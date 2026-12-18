@@ -7,6 +7,7 @@ $py = ".\.venv\Scripts\python.exe"
     --add-data "bar_profile.json;." `
     --collect-all windows_capture `
     --collect-submodules winrt `
+    --collect-all webview `
     rb_tracker.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 Write-Host "Done: dist\RBTracker.exe"

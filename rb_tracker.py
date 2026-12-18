@@ -20,6 +20,11 @@ import csv
 import re
 import difflib
 import traceback
+import io
+import urllib.request
+import urllib.parse
+import urllib.error
+import uuid
 from collections import deque, Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -91,6 +96,11 @@ DEFAULTS = {
     "debug": False,
     "sound": True,
     "db_path": "rb_tracker.db",
+    "sync_enabled": False,       # отправлять боссов и смерти на сервер (VDS)
+    "sync_url": "",              # https://rb.example.com
+    "sync_key": "",              # токен из RB_INGEST_KEYS на сервере
+    "sync_interval": 60,         # сек между проверками (новая смерть уходит сразу)
+    "l2c_game": "main",          # раздел l2central.info: main | essence | classic
 }
 
 
@@ -200,7 +210,22 @@ CREATE TABLE IF NOT EXISTS kills (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_kills_boss_time ON kills(boss_id, killed_at);
+-- удалённые смерти, о которых ещё не сообщили серверу
+CREATE TABLE IF NOT EXISTS kill_tombstones (uid TEXT PRIMARY KEY);
 """
+
+# uid записи; у старых (до появления kills.uid) это «босс|время»
+UID_SQL = "COALESCE(k.uid, b.name || '|' || k.killed_at)"
+
+
+def respawn_window(boss, when):
+    """Окно респауна босса после смерти в момент when -> (с, по) в ISO или (None, None)."""
+    rmin, rmax = boss["respawn_min_hours"], boss["respawn_max_hours"]
+    if rmin is None and rmax is None:
+        return None, None
+    rmin = rmin if rmin is not None else rmax
+    rmax = rmax if rmax is not None else rmin
+    return utc_iso(when + timedelta(hours=rmin)), utc_iso(when + timedelta(hours=rmax))
 
 
 class Db:
@@ -209,8 +234,34 @@ class Db:
         c = self._connect()
         try:
             c.executescript(SCHEMA)
+            self._migrate(c)
         finally:
             c.close()
+
+    @staticmethod
+    def _migrate(c):
+        # kills.synced: 0 — ещё не отправлено на сервер (старые записи уйдут при первой синхронизации)
+        cols = {r[1] for r in c.execute("PRAGMA table_info(kills)")}
+        if "synced" not in cols:
+            try:
+                c.execute("ALTER TABLE kills ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError:   # другой экземпляр успел раньше
+                pass
+        # kills.uid: стабильный идентификатор записи для сервера (переживает правку времени).
+        # Старым записям ставим прежний ключ «босс|время», чтобы уже отправленные не задвоились.
+        if "uid" not in cols:
+            try:
+                c.execute("ALTER TABLE kills ADD COLUMN uid TEXT")
+            except sqlite3.OperationalError:
+                pass
+        c.execute("UPDATE kills SET uid = (SELECT name FROM bosses WHERE id = kills.boss_id) || '|' || killed_at "
+                  "WHERE uid IS NULL")
+        # bosses.l2c_id: id NPC на l2central.info (имя и картинка подтягиваются оттуда)
+        if "l2c_id" not in {r[1] for r in c.execute("PRAGMA table_info(bosses)")}:
+            try:
+                c.execute("ALTER TABLE bosses ADD COLUMN l2c_id INTEGER")
+            except sqlite3.OperationalError:
+                pass
 
     def _connect(self):
         c = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
@@ -238,14 +289,23 @@ class Db:
         with self.conn() as c:
             return c.execute("SELECT * FROM bosses WHERE id=?", (boss_id,)).fetchone()
 
-    def save_boss(self, boss_id, name, aliases, rmin, rmax, active):
+    def save_boss(self, boss_id, name, aliases, rmin, rmax, active, l2c_id=None):
         with self.conn() as c:
             if boss_id is None:
-                c.execute("INSERT INTO bosses(name,aliases,respawn_min_hours,respawn_max_hours,is_active) VALUES(?,?,?,?,?)",
-                          (name, aliases, rmin, rmax, int(active)))
+                c.execute("INSERT INTO bosses(name,aliases,respawn_min_hours,respawn_max_hours,is_active,l2c_id) "
+                          "VALUES(?,?,?,?,?,?)", (name, aliases, rmin, rmax, int(active), l2c_id))
             else:
-                c.execute("UPDATE bosses SET name=?,aliases=?,respawn_min_hours=?,respawn_max_hours=?,is_active=? WHERE id=?",
-                          (name, aliases, rmin, rmax, int(active), boss_id))
+                c.execute("UPDATE bosses SET name=?,aliases=?,respawn_min_hours=?,respawn_max_hours=?,is_active=?,l2c_id=? "
+                          "WHERE id=?", (name, aliases, rmin, rmax, int(active), l2c_id, boss_id))
+
+    def rename_boss(self, boss_id, name):
+        """Имя из l2central; при конфликте с другим боссом оставляет прежнее."""
+        try:
+            with self.conn() as c:
+                c.execute("UPDATE bosses SET name=? WHERE id=?", (name, boss_id))
+            return True
+        except sqlite3.IntegrityError:
+            return False
 
     def kill_count(self, boss_id):
         with self.conn() as c:
@@ -254,6 +314,8 @@ class Db:
     def delete_boss(self, boss_id):
         with self.conn() as c:
             c.execute("BEGIN IMMEDIATE")
+            c.execute(f"INSERT OR IGNORE INTO kill_tombstones(uid) SELECT {UID_SQL} FROM kills k "
+                      "JOIN bosses b ON b.id = k.boss_id WHERE k.boss_id=?", (boss_id,))
             c.execute("DELETE FROM kills WHERE boss_id=?", (boss_id,))
             c.execute("DELETE FROM bosses WHERE id=?", (boss_id,))
             c.execute("COMMIT")
@@ -271,9 +333,93 @@ class Db:
         with self.conn() as c:
             return c.execute("SELECT * FROM kills WHERE boss_id=? ORDER BY killed_at DESC, id DESC", (boss_id,)).fetchall()
 
-    def delete_kill(self, kill_id):
+    def kill(self, kill_id):
         with self.conn() as c:
+            return c.execute("SELECT * FROM kills WHERE id=?", (kill_id,)).fetchone()
+
+    def update_kill(self, kill_id, boss_id, when, note):
+        """Правка записи: босс, время, заметка. Окно респауна пересчитывается, запись уходит на сервер заново.
+        -> (ok, текст)."""
+        c = self._connect()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            k = c.execute("SELECT k.*, b.name AS boss_name FROM kills k JOIN bosses b ON b.id=k.boss_id "
+                          "WHERE k.id=?", (kill_id,)).fetchone()
+            boss = c.execute("SELECT * FROM bosses WHERE id=?", (boss_id,)).fetchone()
+            if k is None or boss is None:
+                c.execute("ROLLBACK")
+                return False, "запись или босс не найдены (возможно, удалены в другом окне)"
+            rf, rt = respawn_window(boss, when)
+            uid = k["uid"] or f'{k["boss_name"]}|{k["killed_at"]}'
+            c.execute("UPDATE kills SET boss_id=?, killed_at=?, note=?, respawn_from=?, respawn_to=?, "
+                      "uid=?, synced=0 WHERE id=?",
+                      (boss_id, utc_iso(when), note, rf, rt, uid, kill_id))
+            c.execute("COMMIT")
+            return True, ""
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            c.close()
+
+    # --- синхронизация с сервером ---
+    def sync_pending(self, limit=500):
+        with self.conn() as c:
+            return c.execute(
+                f"SELECT k.id, {UID_SQL} AS uid, "
+                "k.killed_at, k.window_label, k.last_hp_pct, k.source, k.note, "
+                "k.respawn_from, k.respawn_to, b.name AS boss_name "
+                "FROM kills k JOIN bosses b ON b.id = k.boss_id WHERE k.synced = 0 "
+                "ORDER BY k.killed_at LIMIT ?", (limit,)).fetchall()
+
+    def mark_synced(self, ids):
+        ids = list(ids)
+        with self.conn() as c:
+            for i in range(0, len(ids), 400):
+                part = ids[i:i + 400]
+                c.execute(f"UPDATE kills SET synced=1 WHERE id IN ({','.join('?' * len(part))})", part)
+
+    def reset_sync(self):
+        with self.conn() as c:
+            c.execute("UPDATE kills SET synced=0")
+
+    def clear_all_deletes(self):
+        with self.conn() as c:
+            c.execute("DELETE FROM kill_tombstones")
+
+    def counts(self):
+        """(боссов, смертей) в локальной базе."""
+        with self.conn() as c:
+            return (c.execute("SELECT COUNT(*) FROM bosses").fetchone()[0],
+                    c.execute("SELECT COUNT(*) FROM kills").fetchone()[0])
+
+    def all_uids(self):
+        with self.conn() as c:
+            return [r[0] for r in c.execute(
+                f"SELECT {UID_SQL} FROM kills k JOIN bosses b ON b.id = k.boss_id")]
+
+    def delete_kill(self, kill_id):
+        """Удаляет запись и помнит её uid, чтобы сообщить серверу об удалении."""
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute(f"INSERT OR IGNORE INTO kill_tombstones(uid) SELECT {UID_SQL} FROM kills k "
+                      "JOIN bosses b ON b.id = k.boss_id WHERE k.id=?", (kill_id,))
             c.execute("DELETE FROM kills WHERE id=?", (kill_id,))
+            c.execute("COMMIT")
+
+    def pending_deletes(self, limit=500):
+        with self.conn() as c:
+            return [r[0] for r in c.execute("SELECT uid FROM kill_tombstones LIMIT ?", (limit,))]
+
+    def clear_deletes(self, uids):
+        uids = list(uids)
+        with self.conn() as c:
+            for i in range(0, len(uids), 400):
+                part = uids[i:i + 400]
+                c.execute(f"DELETE FROM kill_tombstones WHERE uid IN ({','.join('?' * len(part))})", part)
 
     def near_kill(self, boss_id, when, minutes):
         """Есть ли у босса смерть ближе чем minutes минут к моменту when."""
@@ -302,18 +448,11 @@ class Db:
                     if abs((prev - when).total_seconds()) < cooldown_min * 60:
                         c.execute("ROLLBACK")
                         return False, f"кулдаун: смерть уже записана в {local_str(prev)}"
-            rmin, rmax = boss["respawn_min_hours"], boss["respawn_max_hours"]
-            if rmin is None and rmax is None:
-                rf = rt = None
-            else:
-                rmin = rmin if rmin is not None else rmax
-                rmax = rmax if rmax is not None else rmin
-                rf = utc_iso(when + timedelta(hours=rmin))
-                rt = utc_iso(when + timedelta(hours=rmax))
+            rf, rt = respawn_window(boss, when)
             cur = c.execute(
-                "INSERT INTO kills(boss_id,killed_at,window_label,last_hp_pct,source,respawn_from,respawn_to,note) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (boss_id, utc_iso(when), window_label, last_hp, source, rf, rt, note))
+                "INSERT INTO kills(boss_id,killed_at,window_label,last_hp_pct,source,respawn_from,respawn_to,note,uid) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (boss_id, utc_iso(when), window_label, last_hp, source, rf, rt, note, uuid.uuid4().hex))
             kid = cur.lastrowid
             c.execute("COMMIT")
             return True, kid
@@ -1082,6 +1221,364 @@ class Monitor(threading.Thread):
 
 
 # ============================================================================
+# Синхронизация с сервером
+# ============================================================================
+SYNC_BATCH = 500
+
+
+class SyncError(Exception):
+    def __init__(self, text, code=None):
+        super().__init__(text)
+        self.code = code   # HTTP-код ответа сервера, если он был
+
+
+def sync_post(url, key, payload, timeout=15, path="/api/v1/ingest"):
+    """POST на сервер. Возвращает ответ (dict) или бросает SyncError с понятным текстом."""
+    req = urllib.request.Request(
+        url.rstrip("/") + path,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise SyncError("сервер отклонил ключ (401)", 401)
+        raise SyncError(f"сервер ответил {e.code}", e.code)
+    except urllib.error.URLError as e:
+        raise SyncError(f"нет связи: {e.reason}")
+    except (OSError, ValueError) as e:
+        raise SyncError(f"ошибка связи: {e}")
+
+
+def sync_upload_image(url, key, boss_name, data, timeout=20):
+    """Портрет босса на сервер: тело — байты картинки. -> True, если сервер сохранил новую версию."""
+    req = urllib.request.Request(
+        url.rstrip("/") + "/api/v1/boss-image?boss=" + urllib.parse.quote(boss_name, safe=""),
+        data=data, headers={"Content-Type": "application/octet-stream", "Authorization": f"Bearer {key}"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return bool(json.load(r).get("changed"))
+    except urllib.error.HTTPError as e:
+        raise SyncError("сервер отклонил ключ (401)" if e.code == 401 else f"сервер ответил {e.code}", e.code)
+    except urllib.error.URLError as e:
+        raise SyncError(f"нет связи: {e.reason}")
+    except (OSError, ValueError) as e:
+        raise SyncError(f"ошибка связи: {e}")
+
+
+class Syncer(threading.Thread):
+    """Фоновая отправка боссов и смертей на сервер. Идемпотентна: сервер отсекает повторы,
+    поэтому при обрыве связи просто повторяем в следующем цикле."""
+
+    def __init__(self, store, db):
+        super().__init__(daemon=True)
+        self.store, self.db = store, db
+        self.stop_evt = threading.Event()
+        self.wake = threading.Event()
+        self.lock = threading.Lock()
+        self.status = ("off", "Синхронизация выключена")
+        self.sent_bosses = None   # последний успешно отправленный список боссов
+        self.full_evt = threading.Event()
+        self.sent_images = {}     # имя босса -> (файл, mtime, размер) последней отправленной картинки
+
+    def kick(self):
+        self.wake.set()
+
+    def request_full(self):
+        """Полная синхронизация: сервер становится точной копией трекера (выполняется в фоновом потоке)."""
+        self.full_evt.set()
+        self.wake.set()
+
+    def stop(self):
+        self.stop_evt.set()
+        self.wake.set()
+
+    def get_status(self):
+        with self.lock:
+            return self.status
+
+    def _set(self, kind, text):
+        with self.lock:
+            self.status = (kind, f"[{datetime.now().strftime('%H:%M:%S')}] {text}")
+
+    def run(self):
+        while not self.stop_evt.is_set():
+            self.wake.clear()   # kick во время отправки не потеряется: следующий wait сразу вернётся
+            cfg = self.store.get()
+            if cfg["sync_enabled"] and cfg["sync_url"].strip() and cfg["sync_key"].strip():
+                try:
+                    if self.full_evt.is_set():
+                        self.full_evt.clear()
+                        self.full_sync(cfg)
+                    else:
+                        self.sync_once(cfg)
+                except SyncError as e:
+                    self._set("err", f"Сервер: {e}. Повторю позже.")
+                except Exception as e:
+                    traceback.print_exc()
+                    self._set("err", f"Сервер: внутренняя ошибка ({e})")
+            else:
+                self.full_evt.clear()
+                self._set("off", "Синхронизация выключена")
+                self.sent_bosses = None
+                self.sent_images = {}
+            try:
+                interval = float(cfg["sync_interval"])
+            except (TypeError, ValueError):
+                interval = 60.0
+            self.wake.wait(max(10.0, min(3600.0, interval)))
+
+    def _bosses_payload(self, game="main"):
+        return [{
+            "name": b["name"],
+            "aliases": [a.strip() for a in (b["aliases"] or "").split(";") if a.strip()],
+            "respawn_min_hours": b["respawn_min_hours"],
+            "respawn_max_hours": b["respawn_max_hours"],
+            "is_active": bool(b["is_active"]),
+            "l2c_id": b["l2c_id"],      # id NPC на l2central.info: страница строит по нему ссылку
+            "l2c_game": game,           # раздел сайта: main | essence | classic
+        } for b in self.db.bosses()]
+
+    def sync_once(self, cfg):
+        url, key = cfg["sync_url"].strip(), cfg["sync_key"].strip()
+        sent = rejected = deleted = 0
+        first_reason = ""
+        while True:
+            rows = self.db.sync_pending(SYNC_BATCH)
+            dels = self.db.pending_deletes(SYNC_BATCH)
+            bosses = self._bosses_payload(cfg.get("l2c_game") or "main")
+            if not rows and not dels and bosses == self.sent_bosses:
+                break
+            kills = [{
+                "boss": r["boss_name"],
+                "killed_at": r["killed_at"],
+                # стабильный ключ записи: не меняется при правке, сервер по нему обновляет, а не дублирует
+                "external_id": r["uid"],
+                "window_label": r["window_label"] or "",
+                "last_hp_pct": r["last_hp_pct"],
+                "source": r["source"] or "",
+                "note": r["note"] or "",
+                "respawn_from": r["respawn_from"],
+                "respawn_to": r["respawn_to"],
+            } for r in rows]
+            res = sync_post(url, key, {"bosses": bosses, "kills": kills, "deleted": dels})
+            self.sent_bosses = bosses
+            self.db.clear_deletes(dels)   # сервер удалил (или такой записи у него уже нет)
+            deleted += len(dels)
+            bad = {x["index"] for x in res.get("rejected", []) if x.get("kind") == "kill"}
+            if not first_reason and res.get("rejected"):
+                first_reason = res["rejected"][0].get("reason", "")
+            self.db.mark_synced([r["id"] for i, r in enumerate(rows) if i not in bad])
+            sent += len(rows) - len(bad)
+            rejected += len(bad)
+            if (len(rows) < SYNC_BATCH and len(dels) < SYNC_BATCH) or (len(bad) == len(rows) and not dels):
+                break   # всё отправлено либо нет прогресса (остальное сервер отклоняет)
+        self._push_images(url, key, cfg.get("l2c_game") or "main")
+        if rejected:
+            self._set("err", f"Сервер отклонил смертей: {rejected} ({first_reason})")
+        elif sent or deleted:
+            parts = ([f"отправлено смертей: {sent}"] if sent else []) + ([f"удалено: {deleted}"] if deleted else [])
+            self._set("ok", "Сервер: " + ", ".join(parts))
+        elif self.status[0] != "ok":
+            self._set("ok", "Связь с сервером есть, всё отправлено")
+
+    def boss_names_with_images(self, game):
+        """Имена боссов, у которых в кэше l2central есть картинка."""
+        names = []
+        for b in self.db.bosses():
+            cached = l2c_cached(game, b["l2c_id"]) if b["l2c_id"] else None
+            if cached and cached[1]:
+                names.append(b["name"])
+        return names
+
+    def _push_images(self, url, key, game):
+        """Портреты боссов из кэша l2central (их скачивает сам трекер) -> сервер. Только новые и изменённые."""
+        for b in self.db.bosses():
+            if not b["l2c_id"]:
+                continue
+            cached = l2c_cached(game, b["l2c_id"])
+            path = cached[1] if cached else None
+            if not path:
+                continue          # картинка ещё не скачана — попробуем в следующем цикле
+            try:
+                st = os.stat(path)
+                sig = (path, st.st_mtime_ns, st.st_size)
+                if self.sent_images.get(b["name"]) == sig:
+                    continue
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            try:
+                sync_upload_image(url, key, b["name"], data)
+            except SyncError as e:
+                if e.code in (400, 413):
+                    self.sent_images[b["name"]] = sig     # сервер не принимает эту картинку — не долбим повторно
+                    continue
+                if e.code in (404, 405):
+                    continue      # босса ещё нет на сервере либо сервер старый (без картинок)
+                raise
+            self.sent_images[b["name"]] = sig
+
+    def full_sync(self, cfg):
+        """Трекер — главная система: выгружает ВСЁ и удаляет на сервере то, чего нет в трекере.
+        Удаление идёт только после успешной выгрузки: при любой ошибке сети на сервере ничего не пропадёт."""
+        url, key = cfg["sync_url"].strip(), cfg["sync_key"].strip()
+        self._set("run", "Полная синхронизация: выгружаю всё…")
+        self.db.reset_sync()
+        self.db.clear_all_deletes()     # итоговая чистка ниже покрывает и удалённые ранее записи
+        self.sent_bosses = None
+        self.sent_images = {}
+        self.sync_once(cfg)
+        unsent = len(self.db.sync_pending(1))
+        try:
+            res = sync_post(url, key, {"kills": self.db.all_uids(), "bosses": [b["name"] for b in self.db.bosses()],
+                                       "images": self.boss_names_with_images(cfg.get("l2c_game") or "main")},
+                            timeout=60, path="/api/v1/reconcile")
+        except SyncError as e:
+            if e.code in (404, 405):   # старый сервер: такого адреса нет
+                raise SyncError("сервер не поддерживает полную синхронизацию — обновите сервер (данные выгружены, "
+                                "ничего не удалено)")
+            raise
+        text = (f"Полная синхронизация завершена. Удалено на сервере: смертей {res.get('kills_deleted', 0)}, "
+                f"боссов {res.get('bosses_deleted', 0)}, картинок {res.get('images_deleted', 0)}.")
+        if unsent:
+            self._set("err", text + " Часть смертей сервер отклонил (на сервере они не появились).")
+        else:
+            self._set("ok", text)
+
+
+# ============================================================================
+# l2central.info: имя и картинка босса по id NPC
+# ============================================================================
+L2C_HOST = "https://l2central.info"
+L2C_GAMES = ("main", "essence", "classic")
+L2C_DIR = os.path.join(APP_DIR, "l2c_cache")
+_L2C_NAME_RE = re.compile(r"<h1[^>]*>(.*?)</h1>", re.S)
+_L2C_IMG_RE = re.compile(r'<div class="preview">\s*<img[^>]*?src="([^"]+)"', re.S)
+
+
+def _l2c_get(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def l2c_cached(game, npc_id):
+    """-> (имя, путь к картинке или None) из кэша либо None."""
+    meta = os.path.join(L2C_DIR, f"{game}_{npc_id}.json")
+    try:
+        with open(meta, "r", encoding="utf-8") as f:
+            name = json.load(f)["name"]
+    except Exception:
+        return None
+    img = os.path.join(L2C_DIR, f"{game}_{npc_id}.img")
+    return name, (img if os.path.exists(img) else None)
+
+
+_L2C_JS = """(() => {
+  const h = document.querySelector('h1'); const im = document.querySelector('.preview img');
+  return h ? JSON.stringify({name: h.textContent.trim(), img: im ? im.src : ''}) : '';
+})()"""
+
+
+def l2c_browser_main(game, npc_id, out_path):
+    """Режим «--l2c-browser»: встроенный браузер (WebView2) открывает страницу и отдаёт имя и адрес картинки в out_path."""
+    import webview
+    url = f"{L2C_HOST}/{game}/npcs/{int(npc_id)}.html"
+    win = webview.create_window("l2central", url, width=900, height=650, hidden=True)
+
+    def work():
+        deadline, seen = time.time() + 25, None
+        try:
+            while time.time() < deadline:
+                time.sleep(0.5)
+                try:
+                    r = win.evaluate_js(_L2C_JS)
+                except Exception:
+                    continue
+                if r:
+                    seen = json.loads(r)
+                    if seen["img"] or time.time() > deadline - 20:   # картинка подгрузилась (или ждали достаточно)
+                        break
+            if seen:
+                with open(out_path, "w", encoding="utf-8") as f:
+                    json.dump(seen, f, ensure_ascii=False)
+        finally:
+            win.destroy()
+    webview.start(work)
+
+
+def _l2c_via_browser(game, npc_id, timeout=40):
+    """Запасной путь: страницу открывает встроенный браузер в отдельном процессе -> (имя, url картинки)."""
+    import subprocess
+    import tempfile
+    fd, out = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    os.remove(out)
+    cmd = ([sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]) +           ["--l2c-browser", game, str(int(npc_id)), out]
+    try:
+        subprocess.run(cmd, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(out, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        raise ValueError("встроенный браузер не смог открыть страницу (нет сети, неверный id или не установлен pywebview/WebView2)")
+    finally:
+        if os.path.exists(out):
+            os.remove(out)
+    return d["name"], d.get("img") or ""
+
+
+def l2c_fetch(game, npc_id, timeout=10):
+    """Получает имя и картинку NPC, кэширует -> (имя, путь к картинке или None). Бросает исключение при ошибке.
+    Сначала обычный запрос; если сайт отдал пустую страницу — открывает её во встроенном браузере."""
+    if game not in L2C_GAMES:
+        game = "main"
+    name, img_url = "", ""
+    try:
+        html = _l2c_get(f"{L2C_HOST}/{game}/npcs/{int(npc_id)}.html", timeout).decode("utf-8", "replace")
+    except Exception:
+        html = ""
+    m = _L2C_NAME_RE.search(html)
+    if m:
+        name = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+        mi = _L2C_IMG_RE.search(html)
+        img_url = mi.group(1) if mi else ""
+    if not name and not html.strip():
+        name, img_url = _l2c_via_browser(game, npc_id)
+    if not name:
+        raise ValueError("не удалось найти имя на странице (неверный id?)")
+    name = name.replace("&amp;", "&").replace("&#039;", "'").replace("&quot;", '"')
+    os.makedirs(L2C_DIR, exist_ok=True)
+    img_path = os.path.join(L2C_DIR, f"{game}_{npc_id}.img")
+    if img_url:
+        try:
+            data = _l2c_get(urllib.parse.urljoin(L2C_HOST + "/", img_url), timeout)
+            Image.open(io.BytesIO(data)).verify()
+            with open(img_path, "wb") as f:
+                f.write(data)
+        except Exception:
+            pass   # без картинки обойдёмся
+    with open(os.path.join(L2C_DIR, f"{game}_{npc_id}.json"), "w", encoding="utf-8") as f:
+        json.dump({"name": name}, f, ensure_ascii=False)
+    return name, (img_path if os.path.exists(img_path) else None)
+
+
+def l2c_thumb(path, size):
+    """Картинка из кэша, вписанная в size x size -> PhotoImage или None."""
+    try:
+        im = Image.open(path).convert("RGBA")
+        im.thumbnail((size, size))
+        return ImageTk.PhotoImage(im)
+    except Exception:
+        return None
+
+
+# ============================================================================
 # Выбор области / точки на картинке
 # ============================================================================
 class ImagePicker(tk.Toplevel):
@@ -1202,13 +1699,17 @@ class ImagePicker(tk.Toplevel):
 # Диалог босса
 # ============================================================================
 class BossDialog(tk.Toplevel):
-    def __init__(self, parent, boss=None):
+    def __init__(self, parent, boss=None, game="main"):
         super().__init__(parent)
         self.title("Босс")
         self.result = None
+        self.game = game
+        self._photo = None
+        self._pulled = None
         self.resizable(False, False)
         f = ttk.Frame(self, padding=10)
         f.pack()
+        self.v_l2c = tk.StringVar(value="" if not boss or not boss["l2c_id"] else str(boss["l2c_id"]))
         self.v_name = tk.StringVar(value=boss["name"] if boss else "")
         self.v_alias = tk.StringVar(value=(boss["aliases"] or "") if boss else "")
         self.v_min = tk.StringVar(value="" if not boss or boss["respawn_min_hours"] is None else str(boss["respawn_min_hours"]))
@@ -1220,15 +1721,78 @@ class BossDialog(tk.Toplevel):
             ttk.Label(f, text=lbl).grid(row=i, column=0, sticky="e", pady=3, padx=4)
             ttk.Entry(f, textvariable=var, width=40).grid(row=i, column=1, pady=3)
         ttk.Checkbutton(f, text="Активен", variable=self.v_act).grid(row=4, column=1, sticky="w")
+        ttk.Label(f, text="ID на l2central:").grid(row=5, column=0, sticky="e", pady=3, padx=4)
+        lf = ttk.Frame(f)
+        lf.grid(row=5, column=1, sticky="w", pady=3)
+        ttk.Entry(lf, textvariable=self.v_l2c, width=12).pack(side="left")
+        ttk.Button(lf, text="Подтянуть имя и картинку", command=self.pull).pack(side="left", padx=6)
+        self.lbl_img = ttk.Label(f, text="", foreground="#666666", compound="left")
+        self.lbl_img.grid(row=6, column=1, sticky="w", pady=(0, 3))
         bf = ttk.Frame(f)
-        bf.grid(row=5, column=0, columnspan=2, pady=(10, 0))
+        bf.grid(row=7, column=0, columnspan=2, pady=(10, 0))
         ttk.Button(bf, text="Сохранить", command=self.ok).pack(side="left", padx=4)
         ttk.Button(bf, text="Отмена", command=self.destroy).pack(side="left", padx=4)
         self.transient(parent)
         self.wait_visibility()
         self.grab_set()
+        c = l2c_cached(game, boss["l2c_id"]) if boss and boss["l2c_id"] else None
+        if c:
+            self.show(*c)
+
+    def l2c_id(self):
+        """-> int | None; ValueError при мусоре в поле."""
+        s = self.v_l2c.get().strip()
+        if not s:
+            return None
+        if not s.isdigit() or int(s) <= 0:
+            raise ValueError
+        return int(s)
+
+    def show(self, name, img):
+        self._photo = l2c_thumb(img, 96) if img else None
+        self.lbl_img.configure(text=name, image=self._photo or "")
+
+    def pull(self, quiet=False):
+        """Подтягивает имя и картинку с l2central, подставляет имя в поле. -> True при успехе."""
+        try:
+            npc = self.l2c_id()
+        except ValueError:
+            messagebox.showerror("Босс", "ID на l2central — целое положительное число.", parent=self)
+            return False
+        if npc is None:
+            return False
+        self.config(cursor="watch")
+        self.update_idletasks()
+        try:
+            name, img = l2c_fetch(self.game, npc)
+        except Exception as e:
+            c = l2c_cached(self.game, npc)
+            if c:
+                name, img = c
+            else:
+                if not quiet:
+                    messagebox.showerror("Босс", f"Не удалось получить данные с l2central:\n{e}", parent=self)
+                return False
+        finally:
+            self.config(cursor="")
+        self._pulled = npc
+        self.v_name.set(name)
+        self.show(name, img)
+        return True
 
     def ok(self):
+        try:
+            self.l2c_id()
+        except ValueError:
+            messagebox.showerror("Босс", "ID на l2central — целое положительное число.", parent=self)
+            return
+        if self.l2c_id() is not None and self.l2c_id() != self._pulled and not self.pull(quiet=True):
+            if not self.v_name.get().strip():
+                messagebox.showerror("Босс", "Не удалось получить имя с l2central — введите название вручную.", parent=self)
+                return
+            if not messagebox.askyesno("Босс", "Не удалось получить данные с l2central.\n"
+                                       "Сохранить с введённым названием (имя и картинка подтянутся позже)?", parent=self):
+                return
         name = self.v_name.get().strip()
         if not name:
             messagebox.showerror("Босс", "Введите название.", parent=self)
@@ -1245,13 +1809,233 @@ class BossDialog(tk.Toplevel):
         if rmin is not None and rmax is not None and rmax < rmin:
             messagebox.showerror("Босс", "«Респ до» не может быть меньше «Респ от».", parent=self)
             return
-        self.result = (name, self.v_alias.get().strip(), rmin, rmax, self.v_act.get())
+        self.result = (name, self.v_alias.get().strip(), rmin, rmax, self.v_act.get(), self.l2c_id())
         self.destroy()
+
+
+def parse_full_time(text):
+    """ДД.ММ.ГГГГ ЧЧ:ММ[:СС] (как показывает история) либо короткие форматы parse_manual_time."""
+    m = re.fullmatch(r"\s*(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*", text)
+    if not m:
+        return parse_manual_time(text)
+    d, mo, y, hh, mm, ss = m.groups()
+    try:
+        return datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0)).astimezone()
+    except ValueError:
+        raise ValueError("Некорректная дата или время.")
+
+
+class KillDialog(tk.Toplevel):
+    """Правка записи смерти: босс, время, заметка."""
+
+    def __init__(self, parent, kill, bosses):
+        super().__init__(parent)
+        self.title("Запись смерти")
+        self.result = None
+        self.resizable(False, False)
+        self.bosses = {b["name"]: b["id"] for b in bosses}
+        cur = next((b["name"] for b in bosses if b["id"] == kill["boss_id"]), "")
+        f = ttk.Frame(self, padding=10)
+        f.pack()
+        self.v_boss = tk.StringVar(value=cur)
+        self.v_time = tk.StringVar(value=local_str(parse_iso(kill["killed_at"])))
+        self.v_note = tk.StringVar(value=kill["note"] or "")
+        ttk.Label(f, text="Босс:").grid(row=0, column=0, sticky="e", padx=4, pady=3)
+        ttk.Combobox(f, textvariable=self.v_boss, values=list(self.bosses), state="readonly", width=37).grid(
+            row=0, column=1, sticky="w")
+        rows = [("Время смерти:", self.v_time), ("Заметка:", self.v_note)]
+        for i, (lbl, var) in enumerate(rows, start=1):
+            ttk.Label(f, text=lbl).grid(row=i, column=0, sticky="e", padx=4, pady=3)
+            ttk.Entry(f, textvariable=var, width=40).grid(row=i, column=1, sticky="w")
+        ttk.Label(f, text="Время: ДД.ММ.ГГГГ ЧЧ:ММ:СС (секунды можно не указывать). Изменения уйдут на сервер.",
+                  foreground="#666666", wraplength=380, justify="left").grid(row=4, column=0, columnspan=2, sticky="w",
+                                                                              padx=4, pady=(4, 0))
+        bf = ttk.Frame(f)
+        bf.grid(row=5, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(bf, text="Сохранить", command=self.ok).pack(side="left", padx=4)
+        ttk.Button(bf, text="Отмена", command=self.destroy).pack(side="left", padx=4)
+        self.transient(parent)
+        self.wait_visibility()
+        self.grab_set()
+
+    def ok(self):
+        boss_id = self.bosses.get(self.v_boss.get())
+        if boss_id is None:
+            messagebox.showerror("Запись смерти", "Выберите босса.", parent=self)
+            return
+        try:
+            when = parse_full_time(self.v_time.get())
+        except ValueError as e:
+            messagebox.showerror("Запись смерти", str(e), parent=self)
+            return
+        if when > datetime.now().astimezone() + timedelta(minutes=5):
+            messagebox.showerror("Запись смерти", "Время смерти не может быть в будущем.", parent=self)
+            return
+        self.result = (boss_id, when, self.v_note.get().strip() or None)
+        self.destroy()
+
+
+class SyncDialog(tk.Toplevel):
+    """Настройки отправки данных на сервер."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.title("Синхронизация с сервером")
+        self.resizable(False, False)
+        cfg = app.cfg()
+        f = ttk.Frame(self, padding=10)
+        f.pack()
+        self.v_on = tk.IntVar(value=int(cfg["sync_enabled"]))
+        self.v_url = tk.StringVar(value=cfg["sync_url"])
+        self.v_key = tk.StringVar(value=cfg["sync_key"])
+        self.v_int = tk.StringVar(value=str(cfg["sync_interval"]))
+        self.v_show = tk.IntVar(value=0)
+        ttk.Checkbutton(f, text="Отправлять боссов и смерти на сервер", variable=self.v_on).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        ttk.Label(f, text="Адрес сервера:").grid(row=1, column=0, sticky="e", padx=4, pady=3)
+        ttk.Entry(f, textvariable=self.v_url, width=44).grid(row=1, column=1, sticky="w")
+        ttk.Label(f, text="Ключ (токен):").grid(row=2, column=0, sticky="e", padx=4, pady=3)
+        self.e_key = ttk.Entry(f, textvariable=self.v_key, width=44, show="•")
+        self.e_key.grid(row=2, column=1, sticky="w")
+        ttk.Checkbutton(f, text="показать ключ", variable=self.v_show,
+                        command=lambda: self.e_key.config(show="" if self.v_show.get() else "•")).grid(
+            row=3, column=1, sticky="w")
+        ttk.Label(f, text="Проверять, сек:").grid(row=4, column=0, sticky="e", padx=4, pady=3)
+        ttk.Spinbox(f, from_=10, to=3600, increment=10, textvariable=self.v_int, width=8).grid(
+            row=4, column=1, sticky="w")
+        ttk.Label(f, text="Новая смерть уходит сразу; интервал нужен для повторов при обрыве связи.",
+                  foreground="#666666").grid(row=5, column=0, columnspan=2, sticky="w", padx=4)
+        self.lbl = ttk.Label(f, text="", wraplength=420, justify="left")
+        self.lbl.grid(row=6, column=0, columnspan=2, sticky="w", padx=4, pady=(8, 0))
+        bf = ttk.Frame(f)
+        bf.grid(row=7, column=0, columnspan=2, pady=(10, 0))
+        self.btn_test = ttk.Button(bf, text="Проверить связь", command=self.test)
+        self.btn_test.pack(side="left", padx=4)
+        ttk.Button(bf, text="Отправить всё заново", command=self.resend).pack(side="left", padx=4)
+        ttk.Button(bf, text="Сохранить", command=self.save).pack(side="left", padx=4)
+        ttk.Button(bf, text="Отмена", command=self.destroy).pack(side="left", padx=4)
+        ff = ttk.Frame(f)
+        ff.grid(row=8, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(ff, text="Полная синхронизация (трекер — главный)…", command=self.full_sync).pack()
+        ttk.Label(ff, text="Выгрузит всё и удалит на сервере то, чего нет в трекере.", foreground="#666666").pack()
+        self.transient(parent)
+        self.wait_visibility()
+        self.grab_set()
+
+    def _values(self, check=True):
+        url, key = self.v_url.get().strip().rstrip("/"), self.v_key.get().strip()
+        try:
+            interval = int(float(self.v_int.get().replace(",", ".")))
+        except ValueError:
+            interval = 60
+        interval = min(max(interval, 10), 3600)
+        if check:
+            if not re.match(r"^https?://[^/\s]+", url, re.I):
+                self.lbl.config(text="Адрес должен начинаться с http:// или https://", foreground="#b00000")
+                return None
+            if not key:
+                self.lbl.config(text="Введите ключ (токен из RB_INGEST_KEYS на сервере).", foreground="#b00000")
+                return None
+        return url, key, interval
+
+    def test(self):
+        v = self._values()
+        if v is None:
+            return
+        url, key, _ = v
+        self.lbl.config(text="Проверяю…", foreground="#444444")
+        self.btn_test.state(["disabled"])
+        out = []
+
+        def work():
+            try:
+                sync_post(url, key, {}, timeout=10)   # пустая пачка: проверяет адрес и ключ, ничего не меняя
+                out.append(("ok", "Связь есть, ключ принят."))
+            except SyncError as e:
+                out.append(("err", f"Не вышло: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def check():
+            if not self.winfo_exists():
+                return
+            if not out:
+                self.after(150, check)
+                return
+            kind, text = out[0]
+            self.lbl.config(text=text, foreground="#1a7a1a" if kind == "ok" else "#b00000")
+            self.btn_test.state(["!disabled"])
+        check()
+
+    def resend(self):
+        if not messagebox.askyesno(APP_NAME, "Отправить на сервер всю историю заново?\n"
+                                   "Повторы сервер отсеет сам, это безопасно.", parent=self):
+            return
+        self.app.db.reset_sync()
+        self.app.syncer.kick()
+        self.lbl.config(text="Вся история поставлена в очередь на отправку.", foreground="#1a7a1a")
+
+    def full_sync(self):
+        if not self.v_on.get():
+            messagebox.showinfo(APP_NAME, "Сначала включите отправку на сервер.", parent=self)
+            return
+        v = self._values()
+        if v is None:
+            return
+        nb, nk = self.app.db.counts()
+        warn = ("В трекере НЕТ ни одной смерти — на сервере будут удалены ВСЕ смерти этого ключа!\n\n"
+                if nk == 0 else "")
+        if not messagebox.askyesno(
+                APP_NAME, f"{warn}Сервер станет точной копией трекера.\n\nВ трекере: боссов {nb}, смертей {nk}.\n"
+                "Всё, чего нет в трекере (смерти этого ключа, боссы без смертей и картинки боссов, которых нет в кэше трекера), будет безвозвратно удалено на сервере.\n\n"
+                "Продолжить?", icon="warning", default="no", parent=self):
+            return
+        if not self.save(close=False):
+            return
+        self.app.syncer.request_full()
+        self.lbl.config(text="Полная синхронизация запущена — ход и итог видны в главном окне.", foreground="#1a7a1a")
+
+    def save(self, close=True):
+        v = self._values(check=bool(self.v_on.get()))
+        if v is None:
+            return False
+        url, key, interval = v
+        host = re.sub(r"^https?://([^/:]+).*$", r"\1", url, flags=re.I)
+        if self.v_on.get() and url.lower().startswith("http://") and host not in ("localhost", "127.0.0.1", "::1"):
+            if not messagebox.askyesno(APP_NAME, "Адрес без https: ключ будет передаваться по сети открытым текстом.\n"
+                                       "Всё равно сохранить?", parent=self):
+                return False
+        self.app.store.set(sync_enabled=bool(self.v_on.get()), sync_url=url, sync_key=key, sync_interval=interval)
+        self.app.syncer.kick()
+        if close:
+            self.destroy()
+        return True
 
 
 # ============================================================================
 # Главное окно
 # ============================================================================
+def install_clipboard_hotkeys(root):
+    """Ctrl+V/C/X/A при любой раскладке. Tk привязывает их к латинским keysym, поэтому с русской
+    раскладкой (keysym «м», «с»…) они молчат. Определяем клавишу по аппаратному коду (V=86, C=67, X=88, A=65)."""
+    actions = {86: "<<Paste>>", 67: "<<Copy>>", 88: "<<Cut>>", 65: "<<SelectAll>>"}
+
+    def on_key(e):
+        if e.keycode not in actions or e.state & 0x20000:    # 0x20000 — Alt (AltGr = Ctrl+Alt): не трогаем
+            return None
+        if e.keysym.lower() in ("v", "c", "x", "a"):          # латиница: Tk уже обработал сам, иначе вставит дважды
+            return None
+        try:
+            e.widget.event_generate(actions[e.keycode])
+        except tk.TclError:
+            pass
+        return "break"
+
+    root.bind_all("<Control-KeyPress>", on_key)
+    return on_key
+
+
 STATE_COLORS = {"TARGET": "#1a9a1a", "EMPTY": "#d98200", "NO_TARGET": "#888888"}
 
 
@@ -1264,8 +2048,10 @@ class App:
             dbp = os.path.join(APP_DIR, dbp)
         self.db = Db(dbp)
         self.monitor = Monitor(self.store, self.db)
+        self.syncer = Syncer(self.store, self.db)
 
         self.root = tk.Tk()
+        install_clipboard_hotkeys(self.root)
         self.root.title(f"{APP_NAME} — {cfg['window_label']}")
         self.root.geometry("1080x860")
         self.vars = {}
@@ -1289,6 +2075,7 @@ class App:
             pass
 
         self.monitor.start()
+        self.syncer.start()
         self.refresh_bosses()
         if not self.db.bosses():
             self.say("Список боссов пуст — добавьте босса кнопкой «Добавить».")
@@ -1314,6 +2101,8 @@ class App:
         self.lbl_window.pack(anchor="w", padx=10)
         self.lbl_capture = ttk.Label(st, text="Захват: —")
         self.lbl_capture.pack(anchor="w", padx=10)
+        self.lbl_sync = ttk.Label(st, text="Синхронизация выключена", foreground="#888888")
+        self.lbl_sync.pack(anchor="w", padx=10)
         self.lbl_msg = ttk.Label(st, text="", wraplength=1000, justify="left", foreground="#0050a0")
         self.lbl_msg.pack(anchor="w", padx=10, pady=(2, 6))
 
@@ -1325,6 +2114,7 @@ class App:
         ttk.Button(b1, text="Выбрать полоску HP", command=self.pick_hp_rect).pack(side="left", padx=4)
         ttk.Button(b1, text="Выбрать область имени", command=self.pick_name_rect).pack(side="left", padx=4)
         ttk.Button(b1, text="Запомнить имя как образец", command=self.enroll_name).pack(side="left", padx=4)
+        ttk.Button(b1, text="Сервер…", command=self.open_sync).pack(side="left", padx=(16, 4))
 
         b2 = ttk.Frame(bt)
         b2.pack(fill="x", pady=3)
@@ -1377,18 +2167,27 @@ class App:
         # таблица боссов
         fb = ttk.LabelFrame(pw, text="Боссы")
         pw.add(fb, weight=3)
-        cols = ("name", "last", "from", "to", "status")
-        self.tv_boss = ttk.Treeview(fb, columns=cols, show="headings", height=8, selectmode="browse")
-        for c, t, w in zip(cols, ["Босс", "Последняя смерть", "Респ с", "Респ по", "Статус"], [220, 150, 110, 110, 330]):
+        cols = ("name", "l2c", "last", "from", "to", "status")
+        ttk.Style().configure("Boss.Treeview", rowheight=36)   # место под иконку босса
+        self.tv_boss = ttk.Treeview(fb, columns=cols, show="tree headings", height=8, selectmode="browse",
+                                    style="Boss.Treeview")
+        self.tv_boss.heading("#0", text="")
+        self.tv_boss.column("#0", width=48, stretch=False, anchor="center")
+        for c, t, w in zip(cols, ["Босс", "ID L2Central", "Последняя смерть", "Респ с", "Респ по", "Статус"],
+                           [200, 90, 150, 110, 110, 300]):
             self.tv_boss.heading(c, text=t)
             self.tv_boss.column(c, width=w, anchor="w")
+        self.boss_icons = {}     # iid -> PhotoImage (ссылки нужны, иначе tkinter их выбросит)
+        self.l2c_pending = set()   # (game, id), которые уже качаются или не удались в этом сеансе
+        self.l2c_pending_rename_fail = set()
         self.tv_boss.tag_configure("open", background="#bff0bf")
         self.tv_boss.tag_configure("passed", background="#ffd9a8")
         self.tv_boss.tag_configure("inactive", foreground="#888888")
-        self.tv_boss.pack(fill="both", expand=True, padx=4, pady=4)
+        self.tv_boss.configure(height=5)
         self.tv_boss.bind("<<TreeviewSelect>>", lambda ev: self.refresh_history())
         bb = ttk.Frame(fb)
-        bb.pack(fill="x", pady=(0, 4))
+        bb.pack(side="bottom", fill="x", pady=(0, 4))   # кнопки первыми: таблица уступает им место
+        self.tv_boss.pack(side="top", fill="both", expand=True, padx=4, pady=4)
         ttk.Button(bb, text="Добавить", command=self.add_boss).pack(side="left", padx=4)
         ttk.Button(bb, text="Изменить", command=self.edit_boss).pack(side="left", padx=4)
         ttk.Button(bb, text="Удалить", command=self.del_boss).pack(side="left", padx=4)
@@ -1401,14 +2200,16 @@ class App:
         # история
         fh = ttk.LabelFrame(pw, text="История смертей выбранного босса")
         pw.add(fh, weight=2)
-        hc = ("time", "window", "hp", "source", "note")
+        hc = ("time", "window", "source", "note")
         self.tv_hist = ttk.Treeview(fh, columns=hc, show="headings", height=6, selectmode="browse")
-        for c, t, w in zip(hc, ["Время", "Окно", "HP до смерти, %", "Источник", "Заметка"], [170, 120, 120, 90, 380]):
+        for c, t, w in zip(hc, ["Время", "Окно", "Источник", "Заметка"], [170, 120, 90, 380]):
             self.tv_hist.heading(c, text=t)
             self.tv_hist.column(c, width=w, anchor="w")
-        self.tv_hist.pack(fill="both", expand=True, padx=4, pady=4)
+        self.tv_hist.bind("<Double-1>", lambda ev: self.edit_kill())
         hb = ttk.Frame(fh)
-        hb.pack(fill="x", pady=(0, 4))
+        hb.pack(side="bottom", fill="x", pady=(0, 4))
+        self.tv_hist.pack(side="top", fill="both", expand=True, padx=4, pady=4)
+        ttk.Button(hb, text="Изменить запись", command=self.edit_kill).pack(side="left", padx=4)
         ttk.Button(hb, text="Удалить запись", command=self.del_kill).pack(side="left", padx=4)
         ttk.Button(hb, text="Экспорт в CSV", command=self.export_csv).pack(side="left", padx=4)
 
@@ -1437,7 +2238,11 @@ class App:
     def on_close(self):
         self.apply_settings()
         self.monitor.stop()
+        self.syncer.stop()
         self.root.destroy()
+
+    def open_sync(self):
+        SyncDialog(self.root, self)
 
     # ---------- выбор окна ----------
     def pick_window(self):
@@ -1593,6 +2398,8 @@ class App:
             self.lbl_window.config(text="Окно не выбрано")
         self.lbl_capture.config(text=f"Захват: {s['method']}")
         self.lbl_msg.config(text=s["message"])
+        kind, text = self.syncer.get_status()
+        self.lbl_sync.config(text=text, foreground={"ok": "#1a7a1a", "err": "#b00000"}.get(kind, "#888888"))
 
         try:
             while True:
@@ -1602,6 +2409,7 @@ class App:
                         play("death")
                     self.refresh_bosses()
                     self.refresh_history()
+                    self.syncer.kick()
                 elif ev[0] == "closed" and not self.closed_warned:
                     self.closed_warned = True
                     self.say("Окно закрыто. Слежение остановлено — выберите окно заново.")
@@ -1650,6 +2458,36 @@ class App:
         except Exception:
             traceback.print_exc()
         self.root.after(1000, self.tick)
+
+    def l2c_sync(self, b, game):
+        """Для босса с id l2central: имя и иконка из кэша; если кэша нет — качает в фоне.
+        -> (имя, PhotoImage | None)."""
+        name, icon = b["name"], None
+        key = (game, b["l2c_id"])
+        c = l2c_cached(*key)
+        if c is None:
+            if key not in self.l2c_pending:
+                self.l2c_pending.add(key)
+
+                def work():
+                    try:
+                        l2c_fetch(*key)
+                    except Exception as e:
+                        print(f"l2central {key}: {e}", file=sys.stderr)
+                threading.Thread(target=work, daemon=True).start()
+            return name, None
+        if c[0] != name and key not in self.l2c_pending_rename_fail:
+            if self.db.rename_boss(b["id"], c[0]):
+                name = c[0]
+            else:
+                self.l2c_pending_rename_fail.add(key)   # такое имя уже занято другим боссом
+        if c[1]:
+            ic = self.boss_icons.get(str(b["id"]))
+            if ic is None or ic[0] != c[1]:
+                ph = l2c_thumb(c[1], 32)
+                ic = self.boss_icons[str(b["id"])] = (c[1], ph)
+            icon = ic[1]
+        return name, icon
 
     def refresh_bosses(self):
         bosses = self.db.bosses()
@@ -1700,11 +2538,13 @@ class App:
                     else:
                         status = f"окно прошло {fmt_td((now - t_to).total_seconds())} назад"
                         tags.append("passed")
-            vals = (b["name"] + ("" if b["is_active"] else " (неактивен)"), last_s, from_s, to_s, status)
+            bname, icon = (self.l2c_sync(b, cfg["l2c_game"]) if b["l2c_id"] else (b["name"], None))
+            vals = (bname + ("" if b["is_active"] else " (неактивен)"), b["l2c_id"] or "", last_s, from_s, to_s, status)
+            kw = dict(values=vals, tags=tags, image=icon or "")
             if self.tv_boss.exists(iid):
-                self.tv_boss.item(iid, values=vals, tags=tags)
+                self.tv_boss.item(iid, **kw)
             else:
-                self.tv_boss.insert("", "end", iid=iid, values=vals, tags=tags)
+                self.tv_boss.insert("", "end", iid=iid, **kw)
             if is_open and not self.was_open.get(b["id"], False) and not self.first_refresh and cfg["sound"]:
                 play("respawn")
             self.was_open[b["id"]] = is_open
@@ -1727,9 +2567,8 @@ class App:
         if bid is None:
             return
         for k in self.db.kills(bid):
-            hp = "" if k["last_hp_pct"] is None else f"{k['last_hp_pct']:.1f}"
             self.tv_hist.insert("", "end", iid=str(k["id"]), values=(
-                local_str(parse_iso(k["killed_at"])), k["window_label"] or "", hp,
+                local_str(parse_iso(k["killed_at"])), k["window_label"] or "",
                 "авто" if k["source"] == "auto" else "вручную", k["note"] or ""))
         for i in keep:
             if self.tv_hist.exists(i):
@@ -1737,7 +2576,7 @@ class App:
 
     # ---------- действия с боссами / смертями ----------
     def add_boss(self):
-        dlg = BossDialog(self.root)
+        dlg = BossDialog(self.root, game=self.cfg()["l2c_game"])
         self.root.wait_window(dlg)
         if dlg.result:
             try:
@@ -1753,7 +2592,7 @@ class App:
             messagebox.showinfo(APP_NAME, "Выберите босса в таблице.")
             return
         bid = int(sel[0])
-        dlg = BossDialog(self.root, self.db.boss(bid))
+        dlg = BossDialog(self.root, self.db.boss(bid), game=self.cfg()["l2c_game"])
         self.root.wait_window(dlg)
         if dlg.result:
             try:
@@ -1801,8 +2640,32 @@ class App:
             if self.cfg()["sound"]:
                 play("death")
             self.v_manual.set("")
+            self.syncer.kick()
         else:
             messagebox.showerror(APP_NAME, str(res))
+        self.refresh_bosses()
+        self.refresh_history()
+
+    def edit_kill(self):
+        sel = self.tv_hist.selection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Выберите запись в истории.")
+            return
+        kill = self.db.kill(int(sel[0]))
+        if kill is None:
+            messagebox.showerror(APP_NAME, "Запись уже удалена.")
+            self.refresh_history()
+            return
+        dlg = KillDialog(self.root, kill, self.db.bosses())
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+        ok, res = self.db.update_kill(kill["id"], *dlg.result)
+        if not ok:
+            messagebox.showerror(APP_NAME, res)
+        else:
+            self.say(f"Запись изменена: {local_str(dlg.result[1])}.")
+            self.syncer.kick()
         self.refresh_bosses()
         self.refresh_history()
 
@@ -1883,6 +2746,8 @@ def selftest():
 
 
 def main():
+    if len(sys.argv) >= 5 and sys.argv[1] == "--l2c-browser":
+        return l2c_browser_main(sys.argv[2], sys.argv[3], sys.argv[4])
     if "--selftest" in sys.argv:
         return selftest()
     cfg_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(APP_DIR, "config.json")

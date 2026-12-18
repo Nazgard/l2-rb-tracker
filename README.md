@@ -37,7 +37,7 @@ python -m venv .venv
 ## Сборка в exe
 
 ```powershell
-.uild_exe.ps1
+.\build_exe.ps1
 ```
 
 Результат — один файл `dist\RBTracker.exe` (около 80 МБ, Python не нужен). Конфиг, база `rb_tracker.db`, папка `names/`

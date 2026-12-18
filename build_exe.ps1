@@ -1,8 +1,10 @@
-# Build single exe: run build_exe.ps1, result is distRBTracker.exe
+# Build single exe: run .\build_exe.ps1, result is dist\RBTracker.exe
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 $py = ".\.venv\Scripts\python.exe"
+if (-not (Test-Path $py)) { throw "venv not found: create it and run pip install -r requirements.txt" }
 & $py -m pip install -q pyinstaller
+if ($LASTEXITCODE -ne 0) { throw "pip install pyinstaller failed" }
 & $py -m PyInstaller --noconfirm --clean --onefile --windowed --name RBTracker `
     --add-data "bar_profile.json;." `
     --collect-all windows_capture `

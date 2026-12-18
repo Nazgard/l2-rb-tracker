@@ -57,6 +57,15 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -o rb-server ./cmd/server; Remo
 Дальше: скопировать `rb-server` в `/opt/rb-tracker`, поднять `deploy/rb-tracker.service`, поставить перед ним nginx/caddy с TLS
 (без HTTPS токен уйдёт открытым текстом). Тесты: `go test ./...`.
 
+### Docker
+
+```powershell
+docker build -t rb-tracker-server server
+docker run -d --name rb-server -p 8080:8080 -v rb-data:/data -e RB_INGEST_KEYS="home-pc:<токен>" rb-tracker-server
+```
+
+База лежит в томе `/data` (`RB_DB=/data/rb.db`). TLS по-прежнему на стороне nginx/caddy.
+
 ## Отправка с ПК
 
 В окне трекера: **Сервер…** → включить, указать адрес (`https://rb.example.com`) и ключ из `RB_INGEST_KEYS`,

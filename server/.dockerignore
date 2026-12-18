@@ -1,0 +1,7 @@
+data/
+rb-server*
+Dockerfile
+.dockerignore
+*.db
+*.db-shm
+*.db-wal

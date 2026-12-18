@@ -2614,6 +2614,7 @@ class App:
                                    + (f" и всю его историю ({n} записей)" if n else "") + "?\nЭто необратимо."):
             return
         self.db.delete_boss(bid)
+        self.syncer.kick()
         if self.cfg()["boss_id"] == bid:
             self.store.set(boss_id=None)
         self.refresh_bosses()
@@ -2677,6 +2678,7 @@ class App:
         vals = self.tv_hist.item(sel[0], "values")
         if messagebox.askyesno(APP_NAME, f"Удалить запись от {vals[0]}?"):
             self.db.delete_kill(int(sel[0]))
+            self.syncer.kick()
             self.refresh_bosses()
             self.refresh_history()
 

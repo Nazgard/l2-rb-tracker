@@ -29,7 +29,7 @@ func main() {
 }
 
 func run(log *slog.Logger) error {
-	addr := env("RB_LISTEN", "127.0.0.1:8080") // наружу — через nginx/caddy с TLS
+	addr := env("RB_LISTEN", "0.0.0.0:8080") // в проде лучше за nginx/caddy с TLS
 	dbPath := env("RB_DB", "data/rb.db")
 	keys, err := parseKeys(os.Getenv("RB_INGEST_KEYS"))
 	if err != nil {

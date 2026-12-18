@@ -116,20 +116,32 @@ function render() {
 }
 
 // ---- загрузка ----
+let loading = false;
 async function load() {
+  if (loading) return;
+  loading = true;
   try {
     const r = await fetch("/api/v1/bosses", { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     bosses = await r.json();
+    // Убираем узлы боссов, которых больше нет на сервере (например, после полной синхронизации).
+    const ids = new Set(bosses.map(b => b.id));
+    for (const m of [cards, portraits]) for (const id of m.keys()) if (!ids.has(id)) m.delete(id);
     $("banner").hidden = true;
     $("upd").textContent = "Обновлено " + new Date().toLocaleTimeString("ru-RU");
     render();
   } catch (e) {
     $("banner").textContent = "Не удалось получить данные: " + e.message;
     $("banner").hidden = false;
+  } finally {
+    loading = false;
   }
 }
 
 load();
-setInterval(load, 30000);  // данные с сервера
+setInterval(load, 10000);   // данные с сервера
 setInterval(render, 1000);  // живые таймеры
+// Фоновые вкладки браузер замораживает: при возврате сразу тянем свежие данные.
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+window.addEventListener("focus", load);
+window.addEventListener("online", load);

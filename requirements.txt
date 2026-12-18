@@ -1,0 +1,10 @@
+mss
+windows-capture
+winrt-runtime
+winrt-Windows.Graphics.Capture
+winrt-Windows.Security.Authorization.AppCapabilityAccess
+pywin32
+pillow
+numpy
+# необязательно (распознавание имени цели):
+pytesseract

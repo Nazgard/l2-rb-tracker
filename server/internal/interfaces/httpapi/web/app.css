@@ -1,0 +1,95 @@
+/* Тёмное фэнтези: камень, старое золото, кровавый акцент. Без внешних шрифтов и картинок. */
+:root {
+  color-scheme: dark;
+  --gold: #c9a24d; --gold-hi: #f0d78c; --gold-lo: #6f5726;
+  --ink: #e8dcc2; --muted: #9a8a68;
+  --stone-0: #0a0807; --stone-1: #14100c; --stone-2: #211a12;
+  --waiting: #e0a030; --window: #5ccf6a; --spawned: #d9483b; --unknown: #8a8272;
+  --serif: "Cinzel", "Trajan Pro", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; color: var(--ink); font: 15px/1.45 "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  background:
+    radial-gradient(1200px 600px at 50% -10%, #2b1d10 0%, transparent 70%),
+    radial-gradient(900px 500px at 100% 100%, #1a0d0b 0%, transparent 70%),
+    repeating-linear-gradient(45deg, #0d0a08 0 3px, #0b0907 3px 6px);
+  background-color: var(--stone-0);
+  min-height: 100vh;
+}
+header, main, footer { max-width: 1040px; margin: 0 auto; padding: 0 1rem; }
+
+/* ---- шапка ---- */
+header { text-align: center; padding-top: 2rem; padding-bottom: 1.6rem; }
+h1 {
+  margin: 0; font: 700 2rem/1.2 var(--serif); letter-spacing: .14em; text-transform: uppercase;
+  background: linear-gradient(180deg, var(--gold-hi) 10%, var(--gold) 55%, var(--gold-lo) 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 2px 6px #000);
+}
+.divider { display: flex; align-items: center; gap: .8rem; max-width: 420px; margin: .8rem auto 0; }
+.divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, transparent, var(--gold)); }
+.divider::after { background: linear-gradient(270deg, transparent, var(--gold)); }
+.divider i { width: 9px; height: 9px; background: var(--gold); transform: rotate(45deg); box-shadow: 0 0 8px var(--gold); }
+
+/* ---- карточки ---- */
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 1.1rem; }
+.empty { color: var(--muted); grid-column: 1 / -1; text-align: center; padding: 2.5rem 0; font-style: italic; }
+
+.card {
+  --c: var(--unknown);
+  position: relative; padding: 1rem 1.15rem 1.05rem;
+  background: linear-gradient(160deg, var(--stone-2) 0%, var(--stone-1) 60%, #0e0b08 100%);
+  border: 1px solid var(--gold-lo); border-radius: 3px;
+  box-shadow: 0 0 0 1px #000, 0 6px 18px #000a, inset 0 0 0 1px #ffffff08, inset 0 1px 0 #f0d78c22, inset 0 -30px 40px -30px color-mix(in srgb, var(--c) 28%, transparent);
+}
+/* золотые уголки */
+.card::before, .card::after {
+  content: ""; position: absolute; width: 14px; height: 14px; pointer-events: none;
+  border: 2px solid var(--gold); opacity: .9;
+}
+.card::before { top: -1px; left: -1px; border-right: 0; border-bottom: 0; }
+.card::after { bottom: -1px; right: -1px; border-left: 0; border-top: 0; }
+.card.waiting { --c: var(--waiting); } .card.window { --c: var(--window); }
+.card.spawned { --c: var(--spawned); } .card.unknown { --c: var(--unknown); }
+.card.window { box-shadow: 0 0 0 1px #000, 0 0 22px #5ccf6a33, 0 6px 18px #000a, inset 0 1px 0 #f0d78c22, inset 0 -30px 40px -30px #5ccf6a40; }
+
+.row { display: flex; justify-content: space-between; align-items: center; gap: .6rem; }
+.name { font: 700 1.15rem/1.2 var(--serif); letter-spacing: .04em; color: var(--gold-hi); text-shadow: 0 1px 3px #000; text-decoration: none; }
+a.name::after { content: " ↗"; font-size: .8em; color: var(--gold); opacity: .6; transition: opacity .2s; }
+a.name:hover, a.name:focus-visible { color: #fff3c9; text-decoration: underline; text-decoration-color: var(--gold); text-underline-offset: 4px; outline: none; }
+a.name:hover::after { opacity: 1; }
+.badge {
+  font: 600 .66rem/1 var(--serif); letter-spacing: .1em; text-transform: uppercase; white-space: nowrap;
+  color: var(--c); padding: .32rem .55rem; border: 1px solid color-mix(in srgb, var(--c) 70%, #000);
+  background: color-mix(in srgb, var(--c) 14%, #000); border-radius: 2px;
+}
+.big {
+  margin: .55rem 0 .15rem; font: 700 1.85rem/1.15 var(--serif); font-variant-numeric: tabular-nums;
+  color: var(--c); text-shadow: 0 0 14px color-mix(in srgb, var(--c) 45%, transparent), 0 2px 2px #000;
+}
+.sub { color: var(--muted); font-size: .86rem; }
+
+/* портрет босса: золотая рамка слева от названия, остальной текст карточки — на всю ширину */
+.row .name { flex: 1; min-width: 0; }
+.portrait {
+  flex: none; width: 3.1rem; height: 3.1rem; object-fit: cover; object-position: top;
+  border: 1px solid var(--gold); border-radius: 2px; background: #000;
+  box-shadow: 0 0 0 1px #000, 0 3px 10px #000a, inset 0 0 0 1px #ffffff14;
+}
+.card.window .portrait { box-shadow: 0 0 0 1px #000, 0 0 12px #5ccf6a66, 0 3px 10px #000a; }
+
+/* полоска времени — как полоска HP: заливка до «сейчас», золотая метка окна респауна */
+.bar {
+  position: relative; height: 12px; margin: .75rem 0 .6rem; overflow: hidden; border-radius: 2px;
+  background: linear-gradient(#050403, #14100c); border: 1px solid var(--gold-lo);
+  box-shadow: inset 0 1px 3px #000;
+}
+.bar .fill { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(#a3342b, #6e1d18 55%, #8a2a22); box-shadow: inset 0 1px 0 #ffffff30; }
+.bar .win { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(45deg, #5ccf6a99 0 4px, #5ccf6a55 4px 8px); border-left: 1px solid #9dffa8; border-right: 1px solid #9dffa8; }
+.bar .now { position: absolute; top: -2px; bottom: -2px; width: 3px; background: var(--gold-hi); box-shadow: 0 0 6px var(--gold-hi); }
+
+/* ---- прочее ---- */
+#banner { max-width: 1008px; margin: 0 auto 1rem; padding: .6rem 1rem; background: #3a0f0c; color: #ffd2cc; border: 1px solid #8a2a22; border-radius: 3px; }
+footer { color: var(--muted); font-size: .8rem; text-align: center; padding-top: 1.6rem; padding-bottom: 2.4rem; }
+@media (max-width: 520px) { h1 { font-size: 1.45rem; } .big { font-size: 1.55rem; } }

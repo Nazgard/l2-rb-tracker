@@ -1,0 +1,17 @@
+[Unit]
+Description=RB Tracker server
+After=network.target
+
+[Service]
+User=rbtracker
+WorkingDirectory=/opt/rb-tracker
+ExecStart=/opt/rb-tracker/rb-server
+# RB_INGEST_KEYS=home-pc:<длинный случайный токен>   (openssl rand -hex 24)
+EnvironmentFile=/etc/rb-tracker.env
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/rb-tracker/data
+
+[Install]
+WantedBy=multi-user.target

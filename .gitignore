@@ -11,3 +11,5 @@ server/rb-server*
 l2c_cache/
 *.db-shm
 *.db-wal
+
+.env

@@ -10,6 +10,26 @@ import rb_tracker as rb
 
 
 class TargetNameTest(unittest.TestCase):
+    def test_auto_hp(self):
+        dataset = Path(__file__).parent / "dataset"
+        labels = json.loads((dataset / "labels.json").read_text(encoding="utf-8"))
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self.assertEqual(rb.read_bar(frame, {})["state"], "NO_TARGET")
+        for filename, label in labels.items():
+            if not filename.endswith(".png"):
+                continue
+            with self.subTest(filename=filename):
+                sample = np.array(Image.open(dataset / filename).convert("RGB"))
+                h, w = sample.shape[:2]
+                frame.fill(0)
+                frame[230:230+h, 510:510+w] = sample
+                bar = rb.read_bar(frame, {"hp_rect": None})
+                self.assertEqual((bar["left"], bar["offset"], bar["edge"]),
+                                 (510 + label["x0"], 230 + label["y"], label["fill_px"]))
+                self.assertEqual(bar["w"], label["x1"] - label["x0"])
+                if label["fill_px"]:
+                    self.assertIsNotNone(rb.target_name_crop(frame, {}, bar))
+
     def test_partial_name(self):
         bosses = [dict(id=1, name="Королева Муравьев", aliases="Queen Ant; АК")]
         for text in ("муравьёв", "Queen", "Рейдовый Босс Queen Ant"):
@@ -25,6 +45,22 @@ class TargetNameTest(unittest.TestCase):
         frame = np.array(Image.open(path).convert("RGB"))
         bar = rb.read_bar(frame[38:], {"hp_rect": [0, 0, 1, 1]})
         self.assertEqual(bar["state"], "NO_TARGET")
+
+    def test_auto_variable_width(self):
+        frame = np.zeros((100, 1600, 3), dtype=np.uint8)
+        for width in (32, 73, 241, 512, 1329):
+            for edge in (0, 1, width // 3, width):
+                with self.subTest(width=width, edge=edge):
+                    frame.fill(0)
+                    rows = frame[64:69, 100:100 + width]
+                    rows[:, :edge] = np.asarray(rb.PROFILE["fill"])[:, None]
+                    rows[:, edge:] = np.asarray(rb.PROFILE["track"])[:, None]
+                    bar = rb.read_bar(frame, {})
+                    self.assertEqual((bar["w"], bar["edge"]), (width, edge))
+                    self.assertAlmostEqual(bar["pct"], 100 * edge / width)
+        frame[30:35, :1500] = np.asarray(rb.PROFILE["fill"])[:, None]
+        frame[50:58, 755:775:2] = 255
+        self.assertEqual(rb.read_bar(frame, {})["offset"], 64)
 
     def test_large_margins_and_low_hp(self):
         cfg = {"hp_rect": [0, 0, 1, 1]}

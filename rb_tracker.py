@@ -725,8 +725,9 @@ def read_bar(frame, cfg, profile=None):
     """Находит полную ширину HP внутри выделения, включая незаполненную часть."""
     out = dict(state=None, pct=None, edge=0, w=0, crop=None, track_score=None, offset=0, left=0)
     prof = profile or PROFILE
-    rect = cfg.get("hp_rect")
-    if not rect or not prof:
+    auto = not cfg.get("hp_rect")
+    rect = cfg.get("hp_rect") or (0, 0, 1, 1)
+    if not prof:
         return out
     fill = np.array(prof["fill"], dtype=np.int16)
     track = np.array(prof["track"], dtype=np.int16)
@@ -738,7 +739,8 @@ def read_bar(frame, cfg, profile=None):
     if h < K or K < 4:
         return out
     tol = int(cfg.get("rgb_tol", 35))
-    out.update(state="NO_TARGET", crop=crop, w=w)
+    preview = crop[:K, :min(w, 387)] if auto else crop
+    out.update(state="NO_TARGET", crop=preview, w=preview.shape[1])
     # И заливка, и пустая дорожка имеют перепад яркости на третьей строке.
     # Одна проверка цвета захватывала бы также тёмную рамку и фон.
     pixels = crop.astype(np.int16)
@@ -747,7 +749,7 @@ def read_bar(frame, cfg, profile=None):
     gradient = ((pixels[1:1 + count, :, 1] - mid[:, :, 1] >= 10)
                 & (mid[:, :, 0] - mid[:, :, 1] >= 13)
                 & (pixels[3:3 + count, :, 0] > mid[:, :, 0]))
-    best_score = 0.0
+    best_score = (False, 0.0)
     for o in np.flatnonzero(gradient.sum(axis=1) >= MIN_BAR_W):
         rows = pixels[o:o + K]
         fill_score = match_rows(rows, fill, tol)
@@ -761,9 +763,18 @@ def read_bar(frame, cfg, profile=None):
                 continue
             left, right = int(span[0]), int(span[-1]) + 1
             width = right - left
+            if auto and o < 15:
+                continue
             if span.size < 0.8 * width:
                 continue
-            score = np.maximum(fill_score[span], empty[span]).sum()
+            # Имя помогает отличить цель от более длинной полоски персонажа.
+            # При исчезновении имени всё ещё нужно видеть пустую дорожку.
+            has_name = False
+            if auto:
+                margin = min(24, width // 10)
+                name = crop[max(0, o - 17):o - 3, left + margin:right - margin]
+                has_name = colored_name_map(name) is not None
+            score = (has_name, np.maximum(fill_score[span], empty[span]).sum())
             if score <= best_score:
                 continue
             best_score = score
@@ -966,7 +977,7 @@ def target_name_crop(frame, cfg, bar):
     if bar["state"] != "TARGET":
         return None
     h, w = frame.shape[:2]
-    x0, y0, x1, _ = rect_to_px(cfg["hp_rect"], w, h)
+    x0, y0, x1, _ = rect_to_px(cfg.get("hp_rect") or (0, 0, 1, 1), w, h)
     x0 += bar["left"]
     x1 = x0 + bar["w"]
     top = y0 + bar["offset"]
@@ -1111,7 +1122,7 @@ class Monitor(threading.Thread):
         res = read_bar(frame, cfg)
         if res["state"] is None:
             self._snap(state=None, pct=None, debug=None)
-            self.say("Выберите полоску HP кнопкой «Выбрать полоску HP»." if PROFILE else
+            self.say("Кадр слишком мал для поиска HP." if PROFILE else
                      "Не найден bar_profile.json (python tools/build_profile.py).")
             return
 
@@ -2105,7 +2116,8 @@ class App:
         b1 = ttk.Frame(bt)
         b1.pack(fill="x", pady=3)
         ttk.Button(b1, text="Выбрать окно", command=self.pick_window).pack(side="left", padx=4)
-        ttk.Button(b1, text="Выбрать полоску HP", command=self.pick_hp_rect).pack(side="left", padx=4)
+        ttk.Button(b1, text="Автопоиск HP", command=self.auto_hp).pack(side="left", padx=4)
+        ttk.Button(b1, text="HP вручную", command=self.pick_hp_rect).pack(side="left", padx=4)
         ttk.Button(b1, text="Настройки…", command=self.open_settings).pack(side="left", padx=4)
 
         ttk.Button(b1, text="Сервер…", command=self.open_sync).pack(side="left", padx=(16, 4))
@@ -2354,6 +2366,10 @@ class App:
             messagebox.showinfo(APP_NAME, "Нет картинки окна. Сначала выберите окно (и не сворачивайте его).")
         return f
 
+    def auto_hp(self):
+        self.store.set(hp_rect=None)
+        self.say("Автопоиск HP включён. Возьмите цель в таргет.")
+
     def pick_hp_rect(self):
         if not PROFILE:
             messagebox.showerror(APP_NAME, "Не найден bar_profile.json. Выполните: python tools/build_profile.py")
@@ -2382,10 +2398,6 @@ class App:
 
     # ---------- флажки ----------
     def on_detect_toggle(self):
-        if self.v_detect.get():
-            cfg = self.cfg()
-            if not cfg["hp_rect"]:
-                messagebox.showinfo(APP_NAME, "Выберите полоску HP. Имя над ней будет найдено автоматически.")
         self.store.set(detect_name=bool(self.v_detect.get()))
 
     def on_debug_toggle(self):

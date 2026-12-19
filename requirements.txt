@@ -6,6 +6,5 @@ winrt-Windows.Security.Authorization.AppCapabilityAccess
 pywin32
 pillow
 numpy
-# необязательно (распознавание имени цели):
-pytesseract
+tesserocr==2.13.0
 pywebview

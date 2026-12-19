@@ -7,7 +7,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image
 
-import rb_tracker as rb
+from client import capture as rb
+from client.hp import read_bar
+from client.monitor import Monitor
 
 
 class CaptureTest(unittest.TestCase):
@@ -25,7 +27,7 @@ class CaptureTest(unittest.TestCase):
                     raw.fill(0)  # старый backend повторно использует память
                 receive(Mock(frame_buffer=np.zeros_like(raw)), None)
                 monitor = Mock(lock=threading.Lock(), last_frame=previous[:, :, 2::-1])
-                snapshot = rb.Monitor.get_frame(monitor)
+                snapshot = Monitor.get_frame(monitor)
                 self.assertTrue(snapshot.flags.c_contiguous)
                 self.assertFalse(np.shares_memory(snapshot, previous))
                 np.testing.assert_array_equal(snapshot, 42)
@@ -33,7 +35,7 @@ class CaptureTest(unittest.TestCase):
                 session.stop()
 
     def test_strided_rgb(self):
-        dataset = Path(__file__).parent / "dataset"
+        dataset = Path(__file__).resolve().parents[1] / "dataset"
         labels = json.loads((dataset / "labels.json").read_text(encoding="utf-8"))
         for name, label in labels.items():
             if not name.endswith(".png"):
@@ -55,8 +57,8 @@ class CaptureTest(unittest.TestCase):
                 y = label["y"]
                 cfg = {"hp_rect": [(label["x0"] - 3) / w, (y - 4) / h,
                                    (label["x1"] + 3) / w, (y + 9) / h]}
-                expected = rb.read_bar(rgb, cfg)
-                actual = rb.read_bar(view, cfg)
+                expected = read_bar(rgb, cfg)
+                actual = read_bar(view, cfg)
                 np.testing.assert_array_equal(actual.pop("crop"), expected.pop("crop"))
                 self.assertEqual(actual, expected)
                 self.assertEqual(actual["state"], "TARGET" if label["fill_px"] else "EMPTY")

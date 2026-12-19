@@ -42,14 +42,14 @@ def main():
 
     # проверка детектора на датасете: область — с запасом по высоте и ширине
     sys.path.insert(0, ROOT)
-    import rb_tracker as rb
+    from client.hp import read_bar
     worst = 0
     for name, L in labels.items():
         img = np.array(Image.open(os.path.join(DS, name)).convert("RGB"))
         H, W = img.shape[:2]
         x0, x1, y0, y1 = L["x0"] - 3, L["x1"] + 3, L["y"] - 4, L["y"] + K + 4
         cfg = {"hp_rect": [x0 / W, y0 / H, x1 / W, y1 / H], "rgb_tol": 35}
-        r = rb.read_bar(img, cfg, prof)
+        r = read_bar(img, cfg, prof)
         want_px = L["fill_px"]
         got_px = r["edge"]
         want_state = "TARGET" if want_px else "EMPTY"

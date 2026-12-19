@@ -131,7 +131,16 @@ python -m venv .venv
 
 | Файл | Назначение |
 |---|---|
-| `rb_tracker.py` | вся программа |
+| `rb_tracker.py` | запуск клиента и настройка масштабирования Windows |
+| `client/app.py`, `dialogs.py`, `theme.py` | главное окно, диалоги и оформление |
+| `client/monitor.py`, `capture.py` | наблюдение за целью и захват окна |
+| `client/hp.py`, `ocr.py`, `vision.py` | анализ HP, чтение имени и обработка изображения |
+| `client/database.py`, `dates.py` | SQLite и работа со временем |
+| `client/config.py`, `paths.py` | настройки и расположение ресурсов |
+| `client/sync.py`, `catalog.py` | синхронизация с сервером и загрузка данных о боссах |
+| `tests/` | тесты клиента для Windows |
+| `tools/`, `dataset/` | подготовка профиля HP и примеры для проверки |
+| `docs/` | руководство в PDF |
 | `server/` | необязательный Go-сервер: принимает смерти от трекеров и показывает их на веб-странице (см. `server/README.md`) |
 | `tessdata/` | модели OCR и лицензия Apache 2.0 |
 | `bar_profile.json` | эталон полоски HP (из `dataset/`) |
@@ -139,3 +148,14 @@ python -m venv .venv
 | `rb_tracker.db` | боссы и история смертей (общая для всех экземпляров) |
 
 Экспорт истории в CSV: UTF-8 с BOM, разделитель `;`, чтобы русский Excel открыл по столбцам.
+
+## Проверка клиента
+
+Из корня проекта после установки зависимостей выполните в PowerShell
+
+```powershell
+.\.venv\Scripts\python -m unittest discover -v
+.\.venv\Scripts\python rb_tracker.py --selftest
+```
+
+Вторая команда открывает тестовое окно и записывает результат проверки захвата, профиля HP и OCR в `selftest.txt`. Игра для проверки не нужна.

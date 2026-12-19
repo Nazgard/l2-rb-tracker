@@ -13,3 +13,6 @@ l2c_cache/
 *.db-wal
 
 .env
+/selftest.txt
+/tmp/
+/output/

@@ -721,6 +721,15 @@ def run_edge(col, gap=3):
     return edge + 1
 
 
+def bar_gradient(pixels, count):
+    """Проверяем перепад на третьей строке без переполнения uint8."""
+    green = pixels[2:2 + count, :, 1].astype(np.int16)
+    red = pixels[2:2 + count, :, 0]
+    return ((pixels[1:1 + count, :, 1] - green >= 10)
+            & (red - green >= 13)
+            & (pixels[3:3 + count, :, 0] > red))
+
+
 def read_bar(frame, cfg, profile=None):
     """Находит полную ширину HP внутри выделения, включая незаполненную часть."""
     out = dict(state=None, pct=None, edge=0, w=0, crop=None, track_score=None, offset=0, left=0)
@@ -734,7 +743,7 @@ def read_bar(frame, cfg, profile=None):
     K = len(fill)
     H, W = frame.shape[:2]
     x0, y0, x1, y1 = rect_to_px(rect, W, H)
-    crop = np.ascontiguousarray(frame[y0:y1, x0:x1])
+    crop = frame[y0:y1, x0:x1]
     h, w = crop.shape[:2]
     if h < K or K < 4:
         return out
@@ -743,20 +752,37 @@ def read_bar(frame, cfg, profile=None):
     out.update(state="NO_TARGET", crop=preview, w=preview.shape[1])
     # И заливка, и пустая дорожка имеют перепад яркости на третьей строке.
     # Одна проверка цвета захватывала бы также тёмную рамку и фон.
-    pixels = crop.astype(np.int16)
     count = h - K + 1
-    mid = pixels[2:2 + count]
-    gradient = ((pixels[1:1 + count, :, 1] - mid[:, :, 1] >= 10)
-                & (mid[:, :, 0] - mid[:, :, 1] >= 13)
-                & (pixels[3:3 + count, :, 0] > mid[:, :, 0]))
+    if auto:
+        # При плотности >= 80% среди каждого третьего столбца остаётся
+        # минимум floor(width/3) - floor(width/5) совпадений, т.е. >= 4
+        # при width >= 32. Точные границы ищем по всем пикселям строки.
+        sample = bar_gradient(crop[:, ::3], count)
+        candidates = np.flatnonzero(sample.sum(axis=1) >= 4)
+    else:
+        candidates = np.arange(count)
+    if not candidates.size:
+        return out
+    # На шумном фоне выгоднее обработать строки одним вызовом NumPy.
+    gradient = None
+    if candidates.size * 16 >= count:
+        gradient = bar_gradient(crop, count)
+        candidates = np.flatnonzero(gradient.sum(axis=1) >= MIN_BAR_W)
     best_score = (False, 0.0)
-    for o in np.flatnonzero(gradient.sum(axis=1) >= MIN_BAR_W):
-        rows = pixels[o:o + K]
+    for o in candidates:
+        rows = crop[o:o + K]
+        if gradient is None:
+            mask = bar_gradient(rows, 1)[0]
+            if np.count_nonzero(mask) < MIN_BAR_W:
+                continue
+        else:
+            mask = gradient[o]
+        rows = np.ascontiguousarray(rows, dtype=np.int16)
         fill_score = match_rows(rows, fill, tol)
         filled = fill_score >= 0.6
         empty = match_rows(rows, track, tol)
         # У скруглённых концов заливки совпадают только три центральные строки.
-        xs = np.flatnonzero(gradient[o] & (filled | (empty >= 0.8)))
+        xs = np.flatnonzero(mask & (filled | (empty >= 0.8)))
         # Пропускаем до трёх повреждённых столбцов внутри одной полоски.
         for span in np.split(xs, np.flatnonzero(np.diff(xs) > 4) + 1):
             if span.size < MIN_BAR_W:

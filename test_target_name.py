@@ -30,6 +30,20 @@ class TargetNameTest(unittest.TestCase):
                 if label["fill_px"]:
                     self.assertIsNotNone(rb.target_name_crop(frame, {}, bar))
 
+    def test_sparse_gradient_at_frame_edge(self):
+        # Как в WGC: каналы RGB в обратном порядке, между пикселями 4 байта.
+        frame = np.zeros((100, 48, 4), dtype=np.uint8)[:, :, 2::-1]
+        for left in range(3):
+            for kind, state in (("fill", "TARGET"), ("track", "EMPTY")):
+                with self.subTest(left=left, kind=kind):
+                    frame.fill(0)
+                    frame[-5:, left:left + 40] = np.asarray(rb.PROFILE[kind])[:, None]
+                    # Повреждаем 20% столбцов именно в предварительной выборке.
+                    frame[-5:, 3:27:3] = 0
+                    bar = rb.read_bar(frame, {})
+                    self.assertEqual((bar["state"], bar["left"], bar["w"], bar["offset"]),
+                                     (state, left, 40, 95))
+
     def test_partial_name(self):
         bosses = [dict(id=1, name="Королева Муравьев", aliases="Queen Ant; АК")]
         for text in ("муравьёв", "Queen", "Рейдовый Босс Queen Ant"):

@@ -121,15 +121,17 @@ def _capture_worker(pipe, hwnd, interval_ms):
     # Драйвер может удерживать ALPC-порт до завершения процесса.
     # Один процесс на сессию, кадры передаём через память, без файлов.
     with pipe:
-        session = _NativeSession(hwnd, interval_ms)
+        session = None
         try:
             while True:
                 try:
                     wait = pipe.recv()
-                except EOFError:
+                except (EOFError, OSError):
                     break
                 if wait is None:
                     break
+                if session is None:
+                    session = _NativeSession(hwnd, interval_ms)
                 frame = session.get(wait)
                 if frame is None:
                     pipe.send((None, None, session.closed, _borderless["status"]))
@@ -141,8 +143,16 @@ def _capture_worker(pipe, hwnd, interval_ms):
                 np.ndarray(frame.shape, np.uint8, buffer=mapping)[:] = frame
                 pipe.send((name, frame.shape, False, _borderless["status"]))
                 del frame
+        except Exception as exc:
+            # Включая отказ Windows при создании сессии. Родитель выбирает
+            # резервный метод, а при закрытии приложения канал уже недоступен.
+            try:
+                pipe.send(f"{type(exc).__name__}: {exc}")
+            except (EOFError, OSError):
+                pass
         finally:
-            session.stop()
+            if session is not None:
+                session.stop()
 
 
 class WgcSession:
@@ -172,7 +182,10 @@ class WgcSession:
             self.pipe.send(wait)
             if not self.pipe.poll(wait + 2):
                 raise TimeoutError("WGC не отвечает")
-            name, shape, self.closed, _borderless["status"] = self.pipe.recv()
+            reply = self.pipe.recv()
+            if isinstance(reply, str):
+                raise RuntimeError(f"WGC: {reply}")
+            name, shape, self.closed, _borderless["status"] = reply
             if name is None:
                 return None
             mapping = mmap.mmap(-1, int(np.prod(shape)), tagname=name, access=mmap.ACCESS_READ)
@@ -211,6 +224,7 @@ class Capturer:
         self.counter = 0
         self.wgc = None
         self.interval_ms = 100
+        self.wgc_failure = None
 
     def _close_wgc(self):
         if self.wgc:
@@ -225,6 +239,7 @@ class Capturer:
     def close(self):
         self._close_wgc()
         self._close_mss()
+        self.wgc_failure = None
 
     @staticmethod
     def geometry(hwnd):
@@ -236,11 +251,23 @@ class Capturer:
     def _wgc(self, hwnd, wrect, client):
         if WindowsCapture is None:
             return None
-        if (self.wgc is None or self.wgc.hwnd != hwnd or self.wgc.closed
-                or self.wgc.interval_ms != self.interval_ms):
+        if self.wgc_failure:
+            failed_hwnd, retry_at, message = self.wgc_failure
+            if failed_hwnd == hwnd and time.monotonic() < retry_at:
+                raise RuntimeError(message)
+            self.wgc_failure = None
+        try:
+            if (self.wgc is None or self.wgc.hwnd != hwnd or self.wgc.closed
+                    or self.wgc.interval_ms != self.interval_ms):
+                self._close_wgc()
+                self.wgc = WgcSession(hwnd, self.interval_ms)
+            f = self.wgc.get(wait=0.8 if time.monotonic() - self.wgc.started < 1.0 else 0.0)
+            if self.wgc.closed:
+                raise RuntimeError("WGC: сессия закрыта")
+        except Exception as exc:
             self._close_wgc()
-            self.wgc = WgcSession(hwnd, self.interval_ms)
-        f = self.wgc.get(wait=0.8 if time.monotonic() - self.wgc.started < 1.0 else 0.0)
+            self.wgc_failure = (hwnd, time.monotonic() + 10, str(exc))
+            raise
         if f is None:
             return None
         fh, fw = f.shape[:2]
@@ -319,7 +346,9 @@ class Capturer:
         f = None
         try:
             f = self._wgc(hwnd, wrect, client)
-        except Exception:
+        except Exception as exc:
+            for fallback in ("printwindow", "mss"):
+                names[fallback] += f" — {exc}"
             f = None
         if f is not None and not is_black(f):
             self._close_mss()

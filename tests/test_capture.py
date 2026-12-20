@@ -16,6 +16,39 @@ from client.config import DEFAULTS
 
 
 class CaptureTest(unittest.TestCase):
+    def test_worker_reports_graphics_error(self):
+        parent, child = rb.multiprocessing.Pipe()
+        with parent, patch.object(rb, "_NativeSession", side_effect=RuntimeError("Graphics capture error")):
+            parent.send(0.8)
+            rb._capture_worker(child, 42, 250)
+            self.assertIn("Graphics capture error", parent.recv())
+            self.assertTrue(child.closed)
+
+    def test_worker_error_fallback_and_retry(self):
+        cap = rb.Capturer()
+        cap.geometry = Mock(return_value=((0, 0, 4, 4), (0, 0, 4, 4)))
+        cap._printwindow = Mock(return_value=np.full((4, 4, 3), 255, dtype=np.uint8))
+        with patch.object(rb, "WindowsCapture"), patch.object(rb.time, "monotonic", return_value=10) as clock, \
+                patch.object(rb.multiprocessing, "get_context") as context:
+            pipe = Mock(closed=False)
+            pipe.close.side_effect = lambda: setattr(pipe, "closed", True)
+            context.return_value.Pipe.return_value = pipe, Mock()
+            pipe.recv.return_value = "Graphics capture error"
+            worker = context.return_value.Process.return_value
+            worker.is_alive.return_value = False
+            for _ in range(2):
+                method = cap.grab(42, "auto")[1]
+                self.assertIn("PrintWindow", method)
+                self.assertIn("Graphics capture error", method)
+            with self.assertRaisesRegex(RuntimeError, "Graphics capture error"):
+                cap.grab(42, "wgc")
+            worker.close.assert_called_once()
+            worker.start.assert_called_once()
+            clock.return_value = 21
+            context.return_value.Pipe.return_value = Mock(closed=False, **{"recv.return_value": "error"}), Mock()
+            cap.grab(42, "auto")
+            self.assertEqual(worker.start.call_count, 2)
+
     def test_native_session_releases_callbacks(self):
         with patch.object(rb, "ensure_borderless"), patch.object(rb, "WindowsCapture") as factory:
             backend = factory.return_value

@@ -9,6 +9,7 @@ RB Tracker — фиксирует время смерти рейд-босса в
 """
 import ctypes
 import os
+import sys
 
 # Поиск HP использует поэлементные операции NumPy. Пул BLAS в каждом
 # процессе только резервирует память. Задаём до первого импорта NumPy.
@@ -29,6 +30,9 @@ def _enable_dpi_awareness():
 _enable_dpi_awareness()
 
 if __name__ == "__main__":
+    # В оконном EXE multiprocessing пишет ошибки в отсутствующий stderr.
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from multiprocessing import freeze_support
     freeze_support()
     from client.app import main

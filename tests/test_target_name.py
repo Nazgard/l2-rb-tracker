@@ -11,6 +11,20 @@ from client.database import Db
 
 
 class TargetNameTest(unittest.TestCase):
+    def test_auto_hp_dense_background(self):
+        rng = np.random.default_rng(42)
+        for width in (32, 40, 66, 130, 387):
+            for left in (0, 48, 63, 64):
+                with self.subTest(width=width, left=left):
+                    frame = rng.integers(0, 256, (80, left + width, 4), dtype=np.uint8)[:, :, 2::-1]
+                    rows = frame[40:45, left:]
+                    rows[:] = np.asarray(hp.PROFILE["fill"])[:, None]
+                    if width >= 40:
+                        rows[:, 2::5] = 0  # плотность 80%, разрывы по 1 px
+                    bar = hp.read_bar(frame, {})
+                    self.assertEqual((bar["offset"], bar["left"], bar["w"], bar["edge"]),
+                                     (40, left, width, width))
+
     def test_auto_hp(self):
         dataset = Path(__file__).resolve().parents[1] / "dataset"
         labels = json.loads((dataset / "labels.json").read_text(encoding="utf-8"))

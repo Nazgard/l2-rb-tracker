@@ -82,10 +82,27 @@ class Monitor(threading.Thread):
 
     def run(self):
         cap = Capturer()
+        try:
+            self._loop(cap)
+        finally:
+            try:
+                self._release_capture(cap)
+            finally:
+                if self.ocr_engine is not None:
+                    self.ocr_engine.End()
+
+    def _release_capture(self, cap):
+        with self.lock:
+            self.last_frame = None
+            self.snap.update(debug=None, win=None)
+        cap.close()
+
+    def _loop(self, cap):
         while not self.stop_evt.is_set():
             t0 = time.monotonic()
             cfg = self.store.get()
             period = 1.0 / max(0.5, min(30.0, float(cfg["poll_hz"])))
+            cap.interval_ms = round(period * 1000)
             with self.lock:
                 hwnd, reset = self.hwnd, self.need_reset
                 self.need_reset = False
@@ -103,17 +120,19 @@ class Monitor(threading.Thread):
                 self.det.reset()
                 self.sm.clear()
             self.stop_evt.wait(max(0.01, period - (time.monotonic() - t0)))
-        cap.close()
-        if self.ocr_engine is not None:
-            self.ocr_engine.End()
 
     def step(self, cap, cfg, hwnd):
         if not hwnd:
+            if cap.wgc is not None or cap.sct is not None or self.last_frame is not None:
+                self._release_capture(cap)
             self._snap(status="nowin", state=None, pct=None, win=None, debug=None)
             return
         if not win32gui.IsWindow(hwnd):
             with self.lock:
+                if self.hwnd != hwnd:
+                    return
                 self.hwnd = 0
+            self._release_capture(cap)
             self.det.reset()
             self.sm.clear()
             self._snap(status="closed", state=None, pct=None, win=None, debug=None)
@@ -174,7 +193,10 @@ class Monitor(threading.Thread):
         if cfg["debug"]:
             dbg = dict(crop=res["crop"].copy(), edge=res["edge"], w=res["w"], raw_state=res["state"],
                        raw_pct=res["pct"], track=res["track_score"], ocr=dict(self.ocr))
-        self._snap(state=state, pct=pct, debug=dbg)
+        name = None
+        if cfg["detect_name"] and res["state"] == "TARGET":
+            name = self.ocr["text"] or "не распознано"
+        self._snap(state=state, pct=pct, debug=dbg, ocr=name)
 
         ev = self.det.update(time.monotonic(), state, pct if pct is not None else 0.0, res["state"],
                              float(cfg["low_hp_pct"]), float(cfg["hold_sec"]),

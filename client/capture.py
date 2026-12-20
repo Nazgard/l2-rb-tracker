@@ -2,6 +2,9 @@ import time
 import ctypes
 import ctypes.wintypes
 import threading
+import mmap
+import multiprocessing
+import uuid
 import numpy as np
 import win32gui
 import win32ui
@@ -45,20 +48,19 @@ def ensure_borderless():
     return _borderless["status"]
 
 
-class WgcSession:
-    created = 0   # сколько сессий создано за запуск (каждая на миг показывает рамку, если её не отключить)
+class _NativeSession:
     """Windows Graphics Capture одного окна: кадры приходят из системы, перекрытие другими окнами не мешает."""
 
-    def __init__(self, hwnd):
+    def __init__(self, hwnd, interval_ms=100):
         self.hwnd = hwnd
+        self.interval_ms = interval_ms
         self.lock = threading.Lock()
         self.frame = None
         self.closed = False
         self.started = time.monotonic()
         ensure_borderless()
         # draw_border=False убирает рамку Graphics Capture (Windows 11 / Win10 2004+ без запроса прав для desktop-приложений)
-        cap = WindowsCapture(cursor_capture=False, draw_border=False, minimum_update_interval=100, window_hwnd=hwnd)
-        WgcSession.created += 1
+        cap = WindowsCapture(cursor_capture=False, draw_border=False, minimum_update_interval=interval_ms, window_hwnd=hwnd)
 
         @cap.event
         def on_frame_arrived(frame, control):
@@ -68,13 +70,28 @@ class WgcSession:
             if not WGC_OWNS_BUFFER:
                 buf = buf.copy()
             with self.lock:
-                self.frame = buf
+                if not self.closed:
+                    self.frame = buf
 
         @cap.event
         def on_closed():
-            self.closed = True
+            with self.lock:
+                self.closed = True
+                self.frame = None
 
-        self.control = cap.start_free_threaded()
+        self._backend = cap
+        try:
+            self.control = cap.start_free_threaded()
+        except BaseException:
+            self._detach_backend()
+            raise
+
+    def _detach_backend(self):
+        # windows-capture 2.0.1: native-объект хранит связанные методы
+        # WindowsCapture. Python GC не видит обратную ссылку из Rust.
+        cap, self._backend = self._backend, None
+        cap.frame_handler = cap.closed_handler = None
+        cap.capture = None
 
     def get(self, wait=0.0):
         end = time.monotonic() + wait
@@ -86,10 +103,94 @@ class WgcSession:
             time.sleep(0.02)
 
     def stop(self):
+        with self.lock:
+            self.closed = True
+            self.frame = None
+            control, self.control = self.control, None
+        if control is None:
+            return
         try:
-            self.control.stop()
+            control.stop()
         except Exception:
             pass
+        finally:
+            self._detach_backend()
+
+
+def _capture_worker(pipe, hwnd, interval_ms):
+    # Драйвер может удерживать ALPC-порт до завершения процесса.
+    # Один процесс на сессию, кадры передаём через память, без файлов.
+    with pipe:
+        session = _NativeSession(hwnd, interval_ms)
+        try:
+            while True:
+                try:
+                    wait = pipe.recv()
+                except EOFError:
+                    break
+                if wait is None:
+                    break
+                frame = session.get(wait)
+                if frame is None:
+                    pipe.send((None, None, session.closed, _borderless["status"]))
+                    continue
+                # До следующего запроса держим отображение открытым. У читателя
+                # своя ссылка на него, поэтому старые кадры остаются неизменными.
+                name = "RBTracker-" + uuid.uuid4().hex
+                mapping = mmap.mmap(-1, frame.nbytes, tagname=name)
+                np.ndarray(frame.shape, np.uint8, buffer=mapping)[:] = frame
+                pipe.send((name, frame.shape, False, _borderless["status"]))
+                del frame
+        finally:
+            session.stop()
+
+
+class WgcSession:
+    created = 0
+
+    def __init__(self, hwnd, interval_ms=100):
+        self.hwnd = hwnd
+        self.interval_ms = interval_ms
+        self.closed = False
+        self.started = time.monotonic()
+        ctx = multiprocessing.get_context("spawn")
+        self.pipe, child = ctx.Pipe()
+        self.worker = ctx.Process(target=_capture_worker, args=(child, hwnd, interval_ms), daemon=True)
+        try:
+            self.worker.start()
+        except BaseException:
+            self.pipe.close()
+            raise
+        finally:
+            child.close()
+        WgcSession.created += 1
+
+    def get(self, wait=0.0):
+        if self.closed:
+            return None
+        try:
+            self.pipe.send(wait)
+            if not self.pipe.poll(wait + 2):
+                raise TimeoutError("WGC не отвечает")
+            name, shape, self.closed, _borderless["status"] = self.pipe.recv()
+            if name is None:
+                return None
+            mapping = mmap.mmap(-1, int(np.prod(shape)), tagname=name, access=mmap.ACCESS_READ)
+            return np.ndarray(shape, np.uint8, buffer=mapping)
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self):
+        self.closed = True
+        if self.pipe.closed:
+            return
+        self.pipe.close()
+        self.worker.join(0.75)
+        if self.worker.is_alive():
+            self.worker.terminate()
+            self.worker.join()
+        self.worker.close()
 
 
 def frame_bounds(hwnd):
@@ -109,11 +210,21 @@ class Capturer:
         self.pw_ok = True
         self.counter = 0
         self.wgc = None
+        self.interval_ms = 100
 
-    def close(self):
+    def _close_wgc(self):
         if self.wgc:
             self.wgc.stop()
             self.wgc = None
+
+    def _close_mss(self):
+        if self.sct is not None:
+            sct, self.sct = self.sct, None
+            sct.close()
+
+    def close(self):
+        self._close_wgc()
+        self._close_mss()
 
     @staticmethod
     def geometry(hwnd):
@@ -125,9 +236,10 @@ class Capturer:
     def _wgc(self, hwnd, wrect, client):
         if WindowsCapture is None:
             return None
-        if self.wgc is None or self.wgc.hwnd != hwnd or self.wgc.closed:
-            self.close()
-            self.wgc = WgcSession(hwnd)
+        if (self.wgc is None or self.wgc.hwnd != hwnd or self.wgc.closed
+                or self.wgc.interval_ms != self.interval_ms):
+            self._close_wgc()
+            self.wgc = WgcSession(hwnd, self.interval_ms)
         f = self.wgc.get(wait=0.8 if time.monotonic() - self.wgc.started < 1.0 else 0.0)
         if f is None:
             return None
@@ -193,7 +305,9 @@ class Capturer:
         names = {"wgc": "Graphics Capture (работает при перекрытии)", "printwindow": "PrintWindow (работает при перекрытии)",
                  "mss": "mss (с экрана; окно не должно быть перекрыто)"}
         if mode in ("printwindow", "mss"):
-            self.close()   # в режиме auto/wgc сессию держим открытой: каждый новый запуск рисует рамку
+            self._close_wgc()
+        if mode in ("printwindow", "wgc"):
+            self._close_mss()
         if mode in names:
             fn = {"wgc": lambda: self._wgc(hwnd, wrect, client), "printwindow": lambda: self._printwindow(hwnd, wrect, client),
                   "mss": lambda: self._mss(client)}[mode]
@@ -208,6 +322,7 @@ class Capturer:
         except Exception:
             f = None
         if f is not None and not is_black(f):
+            self._close_mss()
             return f, names["wgc"], wrect, client
         if self.pw_ok or self.counter % 100 == 0:
             try:
@@ -216,5 +331,6 @@ class Capturer:
                 f = None
             self.pw_ok = f is not None and not is_black(f)
             if self.pw_ok:
+                self._close_mss()
                 return f, names["printwindow"], wrect, client
         return self._mss(client), names["mss"], wrect, client

@@ -33,7 +33,7 @@ def match_rows(rows, prof, tol):
     """rows: (K, w, 3) — K подряд идущих строк кадра; prof: (K, 3) — эталон. -> (w,) доля совпавших строк в столбце.
     Полоска в L2 — 5 строк разного цвета (градиент), пустая часть тоже красноватая и полупрозрачная,
     поэтому сравниваем построчно с эталоном, а не ищем «красный»."""
-    return (np.abs(rows.astype(np.int16) - prof[:, None, :]).max(axis=2) <= tol).mean(axis=0)
+    return (np.abs(rows.astype(np.int16, copy=False) - prof[:, None, :]).max(axis=2) <= tol).mean(axis=0)
 
 
 def run_edge(col, gap=3):
@@ -56,6 +56,22 @@ def bar_gradient(pixels, count):
     return ((pixels[1:1 + count, :, 1] - green >= 10)
             & (red - green >= 13)
             & (pixels[3:3 + count, :, 0] > red))
+
+
+def dense_gradient_rows(gradient):
+    """Необходимое условие для полоски шириной от 32 с плотностью >= 80%."""
+    # В одном-двух блоках хотя бы 16 из 32 совпадений попадут в один блок.
+    # Для n >= 3 блоков ширина >= 64*(n-2)+2, и при плотности 80%
+    # среднее число совпадений на блок уже больше 16.
+    h, w = gradient.shape
+    if w < MIN_BAR_W:
+        return np.empty(0, dtype=np.intp)
+    end = w - w % 64
+    blocks = gradient[:, :end].reshape(h, -1, 64).sum(axis=2, dtype=np.uint8)
+    keep = (blocks >= 16).any(axis=1)
+    if end < w:
+        keep |= gradient[:, end:].sum(axis=1, dtype=np.uint8) >= 16
+    return np.flatnonzero(keep)
 
 
 def read_bar(frame, cfg, profile=None):
@@ -95,16 +111,15 @@ def read_bar(frame, cfg, profile=None):
     gradient = None
     if candidates.size * 16 >= count:
         gradient = bar_gradient(crop, count)
-        candidates = np.flatnonzero(gradient.sum(axis=1) >= MIN_BAR_W)
+        candidates = dense_gradient_rows(gradient) if auto else np.flatnonzero(gradient.sum(axis=1) >= MIN_BAR_W)
     best_score = (False, 0.0)
     for o in candidates:
+        if auto and o < 15:
+            continue
         rows = crop[o:o + K]
-        if gradient is None:
-            mask = bar_gradient(rows, 1)[0]
-            if np.count_nonzero(mask) < MIN_BAR_W:
-                continue
-        else:
-            mask = gradient[o]
+        mask = bar_gradient(rows, 1)[0] if gradient is None else gradient[o]
+        if np.count_nonzero(mask) < MIN_BAR_W:
+            continue
         rows = np.ascontiguousarray(rows, dtype=np.int16)
         fill_score = match_rows(rows, fill, tol)
         filled = fill_score >= 0.6
@@ -117,8 +132,6 @@ def read_bar(frame, cfg, profile=None):
                 continue
             left, right = int(span[0]), int(span[-1]) + 1
             width = right - left
-            if auto and o < 15:
-                continue
             if span.size < 0.8 * width:
                 continue
             # Имя помогает отличить цель от более длинной полоски персонажа.

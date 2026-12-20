@@ -141,6 +141,8 @@ class App:
         self.lbl_hp.pack(side="left", padx=10)
         self.lbl_state = ttk.Label(row, text="—", font=("Segoe UI", 24, "bold"))
         self.lbl_state.pack(side="left", padx=10)
+        self.lbl_name = ttk.Label(row, text="", font=("Segoe UI", 14), wraplength=350)
+        self.lbl_name.pack(side="left", padx=10)
         self.lbl_window = ttk.Label(st, text="Окно не выбрано", wraplength=1000, justify="left")
         self.lbl_window.pack(anchor="w", padx=10)
         self.lbl_capture = ttk.Label(st, text="Захват: —")
@@ -368,6 +370,7 @@ class App:
         self.apply_settings()
         self.monitor.stop()
         self.syncer.stop()
+        self.monitor.join(timeout=1.0)
         self.root.destroy()
 
     def open_sync(self):
@@ -461,6 +464,10 @@ class App:
     def poll(self):
         s = self.monitor.get_snapshot()
         status = s["status"]
+        name = ""
+        if status == "running" and s["state"] == "TARGET":
+            name = (s["ocr"] or "…") if self.v_detect.get() else "Распознавание имени выключено"
+        self.lbl_name.config(text=name)
         if status == "running" and s["state"]:
             self.lbl_state.config(text=s["state"], foreground=STATE_COLORS.get(s["state"], TEXT_COLOR))
             self.lbl_hp.config(text="—" if s["pct"] is None else f"{s['pct']:.1f}%")

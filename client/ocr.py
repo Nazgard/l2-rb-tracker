@@ -90,4 +90,19 @@ def target_name_crop(frame, cfg, bar):
 def ocr_name(crop, engine):
     img = prep_name_image(crop)
     engine.SetImage(img)
-    return engine.GetUTF8Text().strip(), img
+    text = engine.GetUTF8Text().strip()
+    # В мелком игровом шрифте разрывы штрихов превращают A в 4.
+    # Для буквенно-цифровых имён проверяем два порога усиления штрихов.
+    if any(c.isdigit() for c in text) and any(c.isalpha() for c in text):
+        readings = []
+        for threshold in (210, 230):
+            binary = img.point(lambda p: 255 if p > threshold else 0)
+            engine.SetImage(binary)
+            candidate = engine.GetUTF8Text().strip()
+            if candidate == text or not candidate:
+                return text, img
+            readings.append(candidate)
+        if readings[0] == readings[1] and difflib.SequenceMatcher(
+                None, text.lower(), candidate.lower()).ratio() >= 0.75:
+            return candidate, binary
+    return text, img

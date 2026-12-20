@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,16 @@ from client.database import Db
 
 
 class TargetNameTest(unittest.TestCase):
+    def test_alphanumeric_name_requires_agreement(self):
+        image = Image.new("L", (20, 10), 200)
+        for second, expected in (("L2AirinRB2", "L2AirinRB2"),
+                                 ("L2AirinRB3", "La4irinRB2")):
+            engine = Mock()
+            engine.GetUTF8Text.side_effect = ["La4irinRB2", "L2AirinRB2", second]
+            with patch.object(ocr, "prep_name_image", return_value=image):
+                text, _ = ocr.ocr_name(None, engine)
+            self.assertEqual(text, expected)
+
     def test_auto_hp_dense_background(self):
         rng = np.random.default_rng(42)
         for width in (32, 40, 66, 130, 387):
